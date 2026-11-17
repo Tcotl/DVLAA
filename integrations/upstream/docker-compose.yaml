@@ -1,6 +1,17 @@
 name: dvlaa-upstream
 
 services:
+  # langflow 以非 root 用户（UID 1000）运行，但命名卷首次创建时目录归属
+  # root，导致写入 secret_key 报 PermissionError（issue #3）。此一次性
+  # 初始化服务以 root 修正卷属主后退出，主服务保持非 root 运行。
+  langflow-init:
+    image: busybox:1.36
+    user: "0:0"
+    command: ["sh", "-c", "mkdir -p /app/langflow && chown -R 1000:1000 /app/langflow && chmod 750 /app/langflow"]
+    volumes:
+      - langflow-data:/app/langflow
+    restart: "no"
+
   langflow:
     image: langflowai/langflow:1.0.18
     restart: unless-stopped
@@ -14,6 +25,8 @@ services:
       LANGFLOW_CONFIG_DIR: /app/langflow
       LANGFLOW_AUTO_LOGIN: "false"
     depends_on:
+      langflow-init:
+        condition: service_completed_successfully
       langflow-db:
         condition: service_healthy
     volumes:
