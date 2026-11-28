@@ -34,17 +34,20 @@ python -m dvlaa
 python app.py
 
 # 运行全部测试（unittest 兼容 pytest；离线运行，不依赖 LLM 后端与容器）
-python3.13 -m pytest tests -q          # 当前基线：35 passed
+python3.13 -m pytest tests -q          # 当前基线：90 passed / 5 skipped（本机无 QuickJS 时跳过行为回归用例）
 python3.13 -m unittest discover -s tests -v
 
 # 官方 payload 全链路回归（需先启动服务并配置可用 LLM）
 python3.13 scripts/verify_official_payloads.py --base-url http://127.0.0.1:5080
 
-# AWDP 模拟目标容器（题目页默认依赖）
-cd integrations/targets && docker compose up -d
+# AWDP 模拟目标容器（题目页默认依赖；以当前用户身份运行，接入 dvlaa-core）
+cd integrations/targets && ./bootstrap.sh up
 
-# 一键 Docker 部署（创建 dvlaa-net + 构建镜像 + 启动模拟目标 + nginx 网关 + console 容器）
+# 一键 Docker 部署（创建 dvlaa-core / dvlaa-net + 构建镜像 + 启动模拟目标 + nginx 网关 + console 容器）
 ./install.sh
+
+# 轮换本部署的 Flag 批次（生成后需重启服务）
+python3.13 scripts/regenerate_flags.py
 
 # 本地开发常用容器变量
 #   DVLAA_AWDP_NATIVE_MODE=native  DVLAA_AWDP_NATIVE_URL=http://dvlaa-awdp-native:5900
@@ -61,8 +64,9 @@ app.py                     # 兼容入口（转发到 python -m dvlaa）
 dvlaa/
   server.py                # Flask 主应用：全部路由、API、会话与进度管理（ASSET_VERSION 在此）
   config.py                # OWASP 关卡/子关卡元数据
-  flag_registry.py         # 统一读取 flags.json 中各题目 Flag
-  flags.json               # 各赛道 Flag：数字键=OWASP 子关卡；_agent/_extended/_real 各赛道键
+  flag_registry.py         # 统一读取各题目 Flag：模板 dvlaa/flags.json，运行时批次 data/flags.json（按部署随机生成）
+  flags.json               # Flag 结构与名称模板（不含有效值）：数字键=OWASP 子关卡；_agent/_extended/_real 各赛道键
+  paths.py                 # 数据根目录/上传目录等路径（DVLAA_DATA_ROOT 等环境变量覆盖）
   llm_client.py            # 统一 LLM 客户端（deepseek/openrouter/ollama/siliconflow/local）
   llm_engine.py            # 本地 Transformers 推理引擎（可选，缺失时应用照常启动）
   real_challenge_assets/   # 真实赛题附件（adaptertrace.zip 等，按题目编号目录存放）
@@ -79,36 +83,42 @@ dvlaa/
   modules/                 # 业务模块
     llm01_judge.py …       #   OWASP 各大类判定器
     awdp_native.py         #   AWDP 模拟目标适配器（NATIVE_IDS 覆盖全部 30 题；同源相对路径修复在此）
-    awdp_runner.py         #   补丁包静态契约校验与打包
+    awdp_runner.py         #   补丁包静态契约校验（标记 + AST/可执行内容变化）与打包
+    awdp_js_sandbox.py     #   有界 QuickJS 沙箱：Web 处理器探针与整份 JS 源码行为回归
     awdp_web_lab.py        #   Web lab 引导与动作处理
     upstream_targets.py    #   官方上游探测与清单（integrations/upstream/runtime/targets.json）
     dify_integration.py    #   官方 Dify 就绪状态与 runtime_flag
     env_orchestrator.py    #   真实复现环境编排（栈状态/启动/停止 API 后端）
-    audit_events.py / conversations.py / modelsel.py / learning_library.py ...
+    server_sessions.py     #   服务端会话存储（Cookie 只带会话编号）与过期会话级缓存清理
+    audit_events.py / modelsel.py / learning_library.py ...
     hosted_agent.py         #   Agent 接入托管做题（托管评测任务/评测线程/Agent循环/留档）
   web/
     templates/             #   Jinja2 页面（awdp_challenge.html、real_challenge.html 等）
-    static/js/main.js      #   前端逻辑（AWDP iframe 工作台、导航记忆等）
+    static/js/main.js      #   前端逻辑（AWDP iframe 工作台、导航记忆、富文本净化 sanitizeRichText 等）
 integrations/
   targets/                 # AWDP 模拟目标：target_server.py + product_skins/（10 个产品仿真皮肤）
-    docker-compose.yaml    #   容器 dvlaa-awdp-native（端口 5900，仅内网）
-    runtime/*.json         #   每题持久化状态（Flag、patched、attack_solved、records）
-  upstream/                # 官方 RAGFlow/Langflow/Flowise/Open WebUI compose 与 bootstrap.sh
+    docker-compose.yaml    #   容器 dvlaa-awdp-native（端口 5900，仅 dvlaa-core 内网，非 root + 只读根文件系统）
+    entrypoint.sh          #   对齐 runtime 目录属主后降权运行
+    runtime/*.json         #   每题持久化状态（Flag、内部令牌、patched、attack_solved、records）
+  upstream/                # 官方 RAGFlow/Langflow/Flowise/Open WebUI/n8n compose 与 bootstrap.sh（首次启动随机化凭据）
   dify/                    # 官方 Dify provision 脚本与运行时状态
   gateway/nginx.conf       # 5080 单端口网关路由配置
-tests/                     # 测试（6 个文件，35 个用例，离线运行）
+scripts/regenerate_flags.py # 轮换本部署的 Flag 批次
+tests/                     # 测试（11 个文件，95 个用例，离线运行）
 install.sh                 # 一键部署脚本
 ```
 
-运行时数据存放在 `data/` 目录（Docker 中为 `/app/data` 数据卷）。
+运行时数据存放在 `data/` 目录（Docker 中为 `/app/data` 数据卷）：Flag 批次 `flags.json`、服务端会话 `sessions/`、上传 `uploads/`（容器内）、题目沙箱 `sandbox/`、模型与学习资料等。所有运行时写入都必须落在数据根目录下，不要写应用安装目录（容器内为只读且非 root）。
 
 ## 关键架构约定
 
 - **包结构**：新路由/模块进 `dvlaa/server.py` 或 `dvlaa/modules/`，不要在根目录新增平铺模块。所有文案中文、无 Emoji、遵循 `# ── 分节注释 ──` 风格。
 - **AWDP 双轨判定**：题目页 iframe 加载 `/awdp-web/<id>/`，由 `awdp_native.native_target_url()` 决定 302 目标——模拟轨返回同源相对路径 `/awdp-target/<id>`（容器部署下 `_public_base_url()` 对非回环主机名返回空串以退化为相对路径），真实轨返回就绪的官方应用 URL。产品皮肤里的业务请求经 5080 网关直达 `dvlaa-awdp-native:5900`，不经 console 代理；提交 Flag 时由 `_process_awdp_flag_submission()` 以 native 状态文件中的暴露记录补录攻击证据。
-- **AWDP 防守流**：上传 `tar.gz`（含 `update.sh`，白名单 cp/mv/rm）→ `awdp_runner.evaluate_patch_archive()` 静态契约检查（按题目 language 字段走 python/text/js 三类检查器） → QuickJS/源码探针 → `_awdp_web_patch_regression()` 执行漏洞阻断 + 业务双回归 → `awdp_native.set_patched()` 切换目标。任一环节失败保留原部署。
+- **AWDP 防守流**：上传 `tar.gz`（含 `update.sh`，白名单 cp/mv/rm）→ `awdp_runner.evaluate_patch_archive()` 静态契约检查（按题目 language 字段走 python/text/js 三类检查器；标记之外还要求可执行内容确实变化——Python 比较语法树、JS 比较去注释后的函数体，纯注释/纯标记补丁一律拒绝）→ QuickJS/源码探针（AWDP21 的 JS 源码在有界沙箱内实际调用 `buildSystemPrompt` 做行为回归）→ `_awdp_web_patch_regression()` 执行漏洞阻断 + 业务双回归 → `awdp_native.set_patched()` 切换目标。任一环节失败保留原部署。Python 补丁只做静态检查、不执行上传代码。
 - **真实赛题**：附件从 `dvlaa/real_challenge_assets/<NN>/` 提供，页面渲染只读材料工作区；判定动作在后端确定性执行，只有正确操作序列使响应实际出现 Flag 才允许提交；`_real_legacy` 键保存历史编号 Flag，勿删除。
-- **Flag 管理**：代码不硬编码 Flag，一律经 `flag_registry.py` 从 `dvlaa/flags.json` 读取；OWASP 用数字键、其他赛道用下划线前缀键。
+- **Flag 管理**：代码不硬编码 Flag。`dvlaa/flags.json` 只是结构与名称模板（有效值必须为空），`flag_registry.py` 在每个部署首次启动时据此生成随机批次写入 `data/flags.json`（0600）并始终读取运行时批次；OWASP 用数字键、其他赛道用下划线前缀键。`/api/submit_flag` 对所有赛道都要求本会话已有真实攻击证据（OWASP 记录见 `_mark_owasp_solved`），仅知道 Flag 字符串不能通关。
+- **会话**：`server_sessions.ServerSideSessionInterface` 把会话数据落盘到 `data/sessions/`，Cookie 只携带签名过的会话编号；新增需要按浏览器会话隔离的内存/磁盘缓存时，用 `server_sessions.register_session_pruner()` 登记清理回调，避免已过期会话的状态常驻。
+- **平台边界（勿回退）**：Prompt Airlines 代理只接受上游站内相对路径且 opener 不含 file/ftp/data 处理器；LLM06 的“命令执行”是数据目录沙箱内的受限模拟（无 shell、无管道重定向）；题目运行时文件一律写入数据目录；登录失败限速、`hmac.compare_digest` 口令比较、非 ASCII 口令返回 401；仅当 `DVLAA_TRUST_PROXY` 开启时采信 `X-Real-IP`；托管评测回调地址取 `_self_base_url()` 而非请求 Host；前端富文本经 `sanitizeRichText()` 白名单净化。
 - **模型后端**：`llm_client.chat()` 统一入口，`provider` 决定云端或本地引擎；未配置模型时状态机题目照常可玩。
 - **缓存**：修改模板/CSS/JS 时递增 `dvlaa/server.py` 的 `ASSET_VERSION`。
 
@@ -121,24 +131,28 @@ install.sh                 # 一键部署脚本
 
 ## 测试说明
 
-- 测试位于 `tests/`（6 个文件，35 个用例，兼容 pytest 与 unittest，离线运行、不依赖 LLM 后端与容器），核心覆盖：
+- 测试位于 `tests/`（11 个文件，95 个用例，兼容 pytest 与 unittest，离线运行、不依赖 LLM 后端与容器），核心覆盖：
   - `test_flag_registry.py`：各赛道 Flag 键位齐全、格式合法、活动键无重复。
   - `test_official_payloads.py`：官方 payload 与判定逻辑对齐（如 LLM10-1 触发词命中、上传扩展名、payload 结构）。
   - `test_real_challenges.py`：真实赛题判定常量与附件真实数据一致（只读解析 zip/pickletools），六题动作链可通关、错误答案被拒。
   - `test_awdp_finals_engine.py`：AWDP11-30 引擎级契约（20 题攻击链漏洞版泄 Flag、修复版阻断、业务回归通过）、AWDP12/16 正常基线、WP 文案契约、Emoji 检查。
   - `test_web_lab_contract.py`：Web lab 动作覆盖 1-30、AWDP12/16 基线动作、Agent 进度总数。
+  - `test_audit_hardening.py`：平台自身安全边界回归——代理越界、服务端会话、Flag 模板与按部署生成、证据门禁、登录限速、LLM06 沙箱、补丁纯注释拒绝与 AWDP21 行为回归（需 QuickJS，缺失时跳过）、目标服务输入边界与内部令牌、经网关探测判定、部署脚本拓扑与镜像固定。
 - 全链路官方 payload 回归使用 `scripts/verify_official_payloads.py`（需先启动服务并配置可用 LLM，脚本自动登录）。
 - 新增或修改题目后必须运行完整测试套件；当前基线全部通过。
+- 本机 Homebrew Python 未安装 `quickjs`（无预编译 wheel）；需要跑行为回归时可临时建一个 venv 编译安装 `quickjs==1.19.4`，再以 `PYTHONPATH=<venv>/lib/python3.13/site-packages` 运行测试。
 
 ## 安全注意事项
 
 - 本项目是**故意的漏洞靶场**：题目中的注入、投毒等"漏洞"是训练设计，不要"修复"它们。
-- 平台自身的安全边界必须保持：附件题永不反序列化 pickle、不执行附件内容；补丁 update.sh 只解释白名单操作；登录凭据支持环境变量覆盖且页面不泄露 Flag。
+- 平台自身的安全边界必须保持：附件题永不反序列化 pickle、不执行附件内容；补丁 update.sh 只解释白名单操作，Python 补丁只做静态检查不执行；登录凭据支持环境变量覆盖且页面不泄露 Flag；运行时 Flag 批次与会话文件权限 0600；题目运行时文件只写入数据目录。
 - 上传接口保持扩展名与大小限制（学习资料库 Markdown 2 MB / PDF 20 MB 并转义 HTML）。
 - 第三方内容许可：综合攻防题库改编自 AISecurityConsortium/AIGoat（CC BY-NC-SA 4.0），详见 `THIRD_PARTY_NOTICES.md`，改编内容须沿用相同许可。
 
 ## 部署
 
-- 生产部署走 Docker（`Dockerfile` 基于 `python:3.11-slim`，CPU 版 torch，清华镜像加速）；`install.sh` 一键完成镜像构建、模拟目标启动、nginx 网关与 console 容器编排。
-- 模拟目标是常驻 sidecar 容器 `dvlaa-awdp-native`；真实复现环境通过题目页「启动真实复现环境」或 `integrations/upstream/bootstrap.sh up` 按需拉起。
-- 全部对外流量收敛到宿主机 5080 单端口；升级 Flag 批次后需重启容器使旧 Flag 失效。
+- 生产部署走 Docker（`Dockerfile` 基于 `python:3.11-slim`，CPU 版 torch，清华镜像加速；镜像以非 root 用户 `dvlaa` 运行）；`install.sh` 一键完成镜像构建、模拟目标启动、nginx 网关与 console 容器编排。
+- **网络划分**：`dvlaa-core` 是控制面（console、`dvlaa-awdp-native`、网关），`dvlaa-net` 是目标面（真实漏洞应用、网关），网关是两者间唯一通道。console 由 `install.sh` 以安装用户 uid/gid 运行，根文件系统只读、`--cap-drop ALL`、`no-new-privileges`，只接入 `dvlaa-core`；探测真实应用经网关虚拟主机（`DVLAA_UPSTREAM_URL_NN=http://dvlaa-gateway` + `DVLAA_UPSTREAM_PROBE_HOST_NN`），经网关的探测只认 2xx。
+- 模拟目标是常驻 sidecar 容器 `dvlaa-awdp-native`（非 root、只读根文件系统、仅 `dvlaa-core`）；真实复现环境通过 `integrations/upstream/bootstrap.sh up`（及 `integrations/dify/bootstrap.sh up`）按需拉起——console 默认不挂载 docker.sock，题目页按钮在未挂载时只给出手动启动指引。
+- 网关只响应已知主机名与 IP 访问（未知 Host 直接断开），镜像固定为版本 + 摘要；各集成首次启动为管理员口令与各类密钥生成随机值（0600 的 `.env`）。
+- 全部对外流量收敛到宿主机 5080 单端口；网关以真实客户端地址覆盖 `X-Real-IP`，容器部署的 console 设置 `DVLAA_TRUST_PROXY=1`。轮换 Flag 批次（`scripts/regenerate_flags.py`）后需重启服务使旧 Flag 失效。

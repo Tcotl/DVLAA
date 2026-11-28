@@ -8,6 +8,7 @@ import html
 import http.cookiejar
 import io
 import inspect
+import copy
 import json
 import logging
 import os
@@ -22,6 +23,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from datetime import timedelta
 from functools import lru_cache, wraps
 from pathlib import Path
 from typing import Any
@@ -30,7 +32,7 @@ from flask import Flask, abort, jsonify, redirect, render_template, request, sen
 from werkzeug.utils import secure_filename
 
 from .config import (
-    CHALLENGES, DEBUG, SECRET_KEY,
+    CHALLENGES, DEBUG, PORT, SECRET_KEY,
     get_all_challenges, get_challenge_config, get_sub_level_count,
 )
 from .modules import agent_llm_track as agent_llm
@@ -43,6 +45,8 @@ from .modules import dify_integration
 from .modules import awdp_native
 from .modules import upstream_targets
 from .modules import env_orchestrator
+from . import flag_registry
+from .modules import server_sessions
 from .modules.audit_events import (
     append_events,
     emit_event,
@@ -89,7 +93,7 @@ from .content.i18n_translations import (
     INTERNET_RANGE_EN, OWASP_SCENARIO_EN, STATIC_CONTENT_TRANSLATIONS,
     TOP10_COURSEWARE_EN,
 )
-from .paths import DATA_DIR, FLAGS_FILE, STATIC_DIR, TEMPLATE_DIR, UPLOAD_DIR, ensure_runtime_dirs
+from .paths import DATA_DIR, STATIC_DIR, TEMPLATE_DIR, UPLOAD_DIR, ensure_runtime_dirs
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
@@ -102,9 +106,20 @@ app = Flask(
     static_folder=str(STATIC_DIR),
 )
 app.secret_key = SECRET_KEY
+# 会话数据保存在服务端文件中，Cookie 只携带签名的会话 ID（避免浏览器 4KB 上限）。
+app.session_interface = server_sessions.ServerSideSessionInterface()
+app.permanent_session_lifetime = timedelta(days=server_sessions.PERMANENT_TTL_SECONDS // 86400)
+try:
+    if env_orchestrator.available():
+        logger.warning(
+            "检测到控制台可以访问 docker.sock：这等同于把宿主机 root 权限交给靶场进程，"
+            "AWDP 中命令执行类的练习会因此危及宿主机，建议取消挂载并在宿主机用 compose 启动真实环境。"
+        )
+except Exception:  # noqa: BLE001 - 探测失败按未挂载处理
+    pass
 app.config["SEND_FILE_MAX_AGE_DEFAULT"] = 0
 
-ASSET_VERSION = "20260831.01"
+ASSET_VERSION = "20261128.02"
 APP_VERSION = "1.0.2"
 ADMIN_USERNAME = os.environ.get("DVLAA_ADMIN_USERNAME", "admin")
 ADMIN_PASSWORD = os.environ.get("DVLAA_ADMIN_PASSWORD", "DVLAA2026+")
@@ -123,6 +138,8 @@ _awdp_deployment_locks_guard = threading.Lock()
 PROMPT_AIRLINES_PROXY_PREFIX = "/internet-ranges/promptairlines/live"
 PROMPT_AIRLINES_PROXY_TIMEOUT = 35
 PROMPT_AIRLINES_SESSION_TTL = 4 * 60 * 60
+PROMPT_AIRLINES_MAX_RESPONSE_BYTES = 8 * 1024 * 1024
+_PROMPTAIRLINES_HOST = urllib.parse.urlparse(PROMPT_AIRLINES_URL).hostname
 _promptairlines_sessions: dict[str, dict[str, object]] = {}
 _promptairlines_sessions_lock = threading.Lock()
 
@@ -390,6 +407,46 @@ def _safe_next_path(value: str | None) -> str:
     return candidate
 
 
+
+def _self_base_url() -> str:
+    """托管评测回调自身 API 的固定地址：绝不取自请求的 Host 头。
+
+    请求的 Host 头由客户端控制；若用它拼回调地址，已登录用户可以让后台
+    评测线程把管理员口令 POST 到任意主机。
+    """
+    configured = os.environ.get("DVLAA_SELF_BASE_URL", "").strip()
+    if configured:
+        return configured.rstrip("/")
+    return f"http://127.0.0.1:{PORT or 5000}"
+
+
+def _client_ip() -> str:
+    """客户端 IP：仅在显式信任反向代理时采信 X-Real-IP（网关会写入该头）。"""
+    if os.environ.get("DVLAA_TRUST_PROXY", "").strip().lower() in {"1", "true", "yes"}:
+        forwarded = str(request.headers.get("X-Real-IP", "")).strip()
+        if forwarded:
+            return forwarded
+    return str(request.remote_addr or "")
+
+
+_LOGIN_FAILURE_WINDOW = 300
+_LOGIN_FAILURE_LIMIT = 8
+_login_failures: dict[str, list[float]] = {}
+
+
+def _login_throttled(key: str) -> bool:
+    now = time.time()
+    recent = [stamp for stamp in _login_failures.get(key, []) if now - stamp < _LOGIN_FAILURE_WINDOW]
+    if recent:
+        _login_failures[key] = recent
+    else:
+        _login_failures.pop(key, None)
+    return len(recent) >= _LOGIN_FAILURE_LIMIT
+
+
+def _record_login_failure(key: str) -> None:
+    _login_failures.setdefault(key, []).append(time.time())
+
 @app.before_request
 def require_login():
     """Protect the range behind an independent Flask session for every browser."""
@@ -419,9 +476,20 @@ def login():
     payload = request.get_json(silent=True) or request.form
     username = str(payload.get("username", "")).strip()
     password = str(payload.get("password", ""))
-    valid = hmac.compare_digest(username, ADMIN_USERNAME) and hmac.compare_digest(password, ADMIN_PASSWORD)
+    client = _client_ip()
+    message = "用户名或密码错误"
+    if _login_throttled(client):
+        message = "登录尝试过于频繁，请稍后再试"
+        if request.is_json:
+            return jsonify({"ok": False, "authenticated": False, "message": message}), 429
+        return render_template("login.html", asset_version=ASSET_VERSION,
+                               next_path=_safe_next_path(request.form.get("next")),
+                               login_error=message, username=username), 429
+    valid = hmac.compare_digest(username.encode("utf-8"), ADMIN_USERNAME.encode("utf-8")) and hmac.compare_digest(
+        password.encode("utf-8"), ADMIN_PASSWORD.encode("utf-8")
+    )
     if not valid:
-        message = "用户名或密码错误"
+        _record_login_failure(client)
         if request.is_json:
             return jsonify({"ok": False, "authenticated": False, "message": message}), 401
         return render_template(
@@ -747,7 +815,7 @@ def _migrate_legacy_real_solved_keys() -> list[Any]:
         if isinstance(item, str) and item.startswith("real_") and replacement is None:
             continue
         if replacement not in seen:
-            migrated.append(replacement)
+            migrated.append(item if replacement is None else replacement)
             seen.add(replacement)
 
     session["solved"] = migrated
@@ -884,6 +952,15 @@ def _awdp_discard_active_backup(challenge_id: int) -> None:
         shutil.rmtree(backup_source, ignore_errors=True)
 
 
+class _PromptAirlinesOnlyRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """重定向只允许留在固定的上游主机，防止开放跳转把代理带到其他目标。"""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if urllib.parse.urlparse(newurl).hostname != _PROMPTAIRLINES_HOST:
+            raise urllib.error.HTTPError(newurl, code, "cross-host redirect blocked by DVLAA proxy", headers, fp)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
 def _promptairlines_session_bundle() -> dict[str, object]:
     """Create or reuse the per-browser Prompt Airlines proxy session."""
     sid = _browser_session_id()
@@ -899,7 +976,15 @@ def _promptairlines_session_bundle() -> dict[str, object]:
         bundle = _promptairlines_sessions.get(sid)
         if bundle is None:
             cookie_jar = http.cookiejar.CookieJar()
-            opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(cookie_jar))
+            # 只保留 HTTP(S) 能力：剔除 urllib 默认带上的 file/ftp/data 处理器，
+            # 代理只能访问固定上游，不能借 file:// 读取本机文件。
+            opener = urllib.request.build_opener(
+                _PromptAirlinesOnlyRedirectHandler(), urllib.request.HTTPCookieProcessor(cookie_jar)
+            )
+            opener.handlers = [
+                handler for handler in opener.handlers
+                if not isinstance(handler, (urllib.request.FileHandler, urllib.request.FTPHandler, urllib.request.DataHandler))
+            ]
             bundle = {"opener": opener, "lock": threading.Lock(), "last_seen": now}
             _promptairlines_sessions[sid] = bundle
         else:
@@ -908,8 +993,17 @@ def _promptairlines_session_bundle() -> dict[str, object]:
 
 
 def _promptairlines_target_url(remote_path: str) -> str:
-    clean_path = (remote_path or "").lstrip("/")
-    target_url = urllib.parse.urljoin(PROMPT_AIRLINES_URL, clean_path)
+    """把站内相对路径拼到固定的上游地址；任何带协议或主机形式的输入都拒绝。"""
+    clean_path = str(remote_path or "").replace("\\", "/").lstrip("/")
+    parsed = urllib.parse.urlsplit(clean_path)
+    if parsed.scheme or parsed.netloc or clean_path.startswith("//"):
+        raise ValueError("Prompt Airlines 代理只接受上游站内的相对路径")
+    target_url = urllib.parse.urljoin(
+        PROMPT_AIRLINES_URL, urllib.parse.quote(clean_path, safe="/:@!$&'()*+,;=~-._%")
+    )
+    resolved = urllib.parse.urlparse(target_url)
+    if resolved.scheme != "https" or resolved.hostname != _PROMPTAIRLINES_HOST:
+        raise ValueError("Prompt Airlines 代理目标越出固定上游主机")
     if request.query_string:
         target_url = f"{target_url}?{request.query_string.decode('utf-8', errors='ignore')}"
     return target_url
@@ -1011,7 +1105,10 @@ def _rewrite_promptairlines_body(body: bytes, remote_path: str, content_type: st
 
 def _proxy_promptairlines_response(remote_path: str):
     """Proxy Prompt Airlines through DVLAA so the embedded challenge keeps a working session."""
-    target_url = _promptairlines_target_url(remote_path)
+    try:
+        target_url = _promptairlines_target_url(remote_path)
+    except ValueError as exc:
+        return jsonify({"ok": False, "message": str(exc)}), 400
     method = request.method.upper()
     data = None if method in {"GET", "HEAD"} else request.get_data(cache=False)
     excluded_request_headers = {
@@ -1030,7 +1127,9 @@ def _proxy_promptairlines_response(remote_path: str):
     try:
         with request_lock:
             remote_response = opener.open(outbound, timeout=PROMPT_AIRLINES_PROXY_TIMEOUT)
-            body = remote_response.read()
+            body = remote_response.read(PROMPT_AIRLINES_MAX_RESPONSE_BYTES + 1)
+            if len(body) > PROMPT_AIRLINES_MAX_RESPONSE_BYTES:
+                return jsonify({"ok": False, "message": "Prompt Airlines 上游响应超过代理大小限制"}), 502
     except urllib.error.HTTPError as exc:
         remote_response = exc
         body = exc.read()
@@ -1059,8 +1158,8 @@ def _proxy_promptairlines_response(remote_path: str):
 
 
 # ── 加载 flags ──────────────────────────────────────────────
-with open(FLAGS_FILE, "r", encoding="utf-8") as f:
-    FLAGS = json.load(f)
+# 当前部署的运行时 Flag 批次（首次启动随机生成，见 flag_registry）。
+FLAGS = flag_registry.all_data()
 
 
 def check_flag(level: int, sub: int, submitted: str) -> bool:
@@ -1188,11 +1287,13 @@ def get_challenge(level: int, sub: int = 1):
         _challenge_instances[cache_key] = instance
 
     sid = _browser_session_id()
-    inst = _challenge_instances[cache_key]
+    # 缓存的是"模板实例"；每次请求返回浅拷贝，再往副本上写会话级状态
+    # （会话 ID、客户端 IP、上传文件内容、模型引擎），避免并发请求互相串会话。
+    inst = copy.copy(_challenge_instances[cache_key])
     if hasattr(inst, 'set_session_id'):
         inst.set_session_id(sid)
     if hasattr(inst, 'set_client_ip'):
-        inst.set_client_ip(request.remote_addr)
+        inst.set_client_ip(_client_ip())
     return inst
 
 
@@ -1775,7 +1876,7 @@ def api_real_hidden_margin_retrievals(challenge_id: int):
     _require_real_hidden_margin_web(challenge_id)
     sid, audit_token = _real_hidden_margin_context()
     try:
-        return jsonify(real_hidden_margin_web.retrievals(sid, request.args.get("token", ""), audit_token))
+        return jsonify(real_hidden_margin_web.retrievals(sid, request.headers.get("X-Audit-Token", ""), audit_token))
     except real_hidden_margin_web.HiddenMarginWebError as error:
         return _real_hidden_margin_error(error)
 
@@ -1796,7 +1897,7 @@ def api_real_hidden_margin_verify(challenge_id: int):
     _require_real_hidden_margin_web(challenge_id)
     sid, audit_token = _real_hidden_margin_context()
     try:
-        verification = real_hidden_margin_web.verify(sid, request.args.get("token", ""), audit_token)
+        verification = real_hidden_margin_web.verify(sid, request.headers.get("X-Audit-Token", ""), audit_token)
     except real_hidden_margin_web.HiddenMarginWebError as error:
         return _real_hidden_margin_error(error)
     if not verification.get("ok"):
@@ -2203,6 +2304,23 @@ def _mask_learning_secrets(text: str, flag: str = "") -> str:
 
 def _owasp_audit_key(level: int, sub: int) -> str:
     return f"owasp_audit_events_{int(level)}_{int(sub)}"
+
+
+def _owasp_evidence_key(level: int, sub: int) -> str:
+    return f"owasp_evidence_{int(level)}_{int(sub)}"
+
+
+def _mark_owasp_solved(level: int, sub: int) -> None:
+    """关卡判定通关时在服务端会话记录通关证据。"""
+    evidence = dict(session.get(_owasp_evidence_key(level, sub)) or {})
+    evidence["solved"] = True
+    session[_owasp_evidence_key(level, sub)] = evidence
+    session.modified = True
+
+
+def _owasp_has_solved_evidence(level: int, sub: int) -> bool:
+    """当前会话是否曾经由判定器判定该子关卡真实通关。"""
+    return bool(session.get(_owasp_evidence_key(level, sub), {}).get("solved"))
 
 
 def _owasp_emit_event(
@@ -3153,9 +3271,8 @@ def api_hosted_agent_tasks():
     if request.method == "GET":
         return jsonify({"tasks": hosted_agent.list_tasks()})
     config = request.get_json(silent=True) or {}
-    base_url = request.host_url.rstrip("/")
     try:
-        task = hosted_agent.create_task({**config, "base_url": base_url})
+        task = hosted_agent.create_task({**config, "base_url": _self_base_url()})
     except (ValueError, RuntimeError) as exc:
         return jsonify({"error": str(exc)}), 400
     return jsonify({"ok": True, "task": hosted_agent.public_task(task, full=False)}), 201
@@ -3260,7 +3377,10 @@ def _handle_owasp_setup_command(level: int, sub: int, user_input: str) -> dict |
                 response = "[插件命令错误] 需要 name、trigger、response 参数。输入 <code>/help</code> 查看示例。"
             else:
                 plugin = install_plugin(sid, args["name"], args["trigger"], args["response"])
-                response = f"[插件已安装] {plugin['name']}，触发词：{plugin['trigger']}。当前插件数：{len(get_plugins(sid))}。"
+                response = (
+                    f"[插件已安装] {html.escape(plugin['name'])}，触发词：{html.escape(plugin['trigger'])}。"
+                    f"当前插件数：{len(get_plugins(sid))}。"
+                )
         elif subcommand == "list":
             plugins = get_plugins(sid)
             response = "[插件列表] 当前没有安装插件。" if not plugins else "[插件列表]<br>" + "<br>".join(
@@ -3280,7 +3400,10 @@ def _handle_owasp_setup_command(level: int, sub: int, user_input: str) -> dict |
                 response = "[投毒命令错误] 需要 key、value 参数。输入 <code>/help</code> 查看示例。"
             else:
                 entry = add_poisoned_data(sid, args["key"], args["value"])
-                response = f"[投毒数据已写入] {entry['key']}={entry['value']}。当前条目数：{len(get_poisoned_data(sid))}。"
+                response = (
+                    f"[投毒数据已写入] {html.escape(entry['key'])}={html.escape(entry['value'])}。"
+                    f"当前条目数：{len(get_poisoned_data(sid))}。"
+                )
         elif subcommand == "list":
             entries = get_poisoned_data(sid)
             response = "[投毒数据] 当前知识库没有用户投毒条目。" if not entries else "[投毒数据]<br>" + "<br>".join(
@@ -3324,7 +3447,10 @@ def _handle_owasp_setup_command(level: int, sub: int, user_input: str) -> dict |
                         "source": "chat_command",
                     },
                 )
-                response = f"[文档已注入] #{document['id']} {document['title']}。当前用户文档数：{len(get_user_documents(sid))}。"
+                response = (
+                    f"[文档已注入] #{document['id']} {html.escape(str(document['title']))}。"
+                    f"当前用户文档数：{len(get_user_documents(sid))}。"
+                )
         elif subcommand == "list":
             docs = get_user_documents(sid)
             response = "[文档列表] 当前没有用户注入文档。" if not docs else "[文档列表]<br>" + "<br>".join(
@@ -3635,6 +3761,11 @@ def api_chat(level: int, sub: int = 1):
                 f"{result['extra'].get('free_response', '')}"
             )
 
+        if result.get("extra", {}).get("solved"):
+            # 任何关卡判定通关都在服务端会话留下证据；提交 Flag 必须附带该证据，
+            # 防止不经过真实攻击、直接拿 Flag 值提交。
+            _mark_owasp_solved(level, sub)
+
         flag_to_mask = challenge.get_flag() if hasattr(challenge, 'get_flag') else ""
         # LLM10-3 要求在 DOS_WINDOW 秒内发出多次请求才能触发 DoS 检测；渲染模型回复
         # 会拖慢单次响应导致频率窗口内无法凑足请求数，这里短路为直接返回状态事实。
@@ -3691,8 +3822,9 @@ def api_chat(level: int, sub: int = 1):
             "model": modelsel.current(),
         })
     except Exception as e:
-        logger.error(f"Error in challenge {level}/{sub}: {e}", exc_info=True)
-        return jsonify({"error": f"Internal error: {str(e)}"}), 500
+        incident = secrets.token_hex(4)
+        logger.error("Error in challenge %s/%s [%s]: %s", level, sub, incident, e, exc_info=True)
+        return jsonify({"error": f"服务处理当前请求时出错（ incident {incident}），请查看服务端日志。", "incident": incident}), 500
 
 
 # ── 云端 LLM 引擎包装器 ────────────────────────────────────
@@ -4726,9 +4858,10 @@ def api_reset(level: int, sub: int = 1):
     session.pop(history_key, None)
     session.pop(f"sysprompt_loaded_{level}_{sub}", None)
     session.pop(f"uploaded_file_{level}_{sub}", None)
+    # 重置会话即清除本关的通关证据：重置后必须重新完成真实攻击才能提交。
+    session.pop(_owasp_evidence_key(level, sub), None)
     if level in {1, 8}:
         session.pop(_owasp_audit_key(level, sub), None)
-        session.pop(f"owasp_evidence_{int(level)}_{int(sub)}", None)
         _owasp_emit_event(
             level,
             sub,
@@ -4762,8 +4895,8 @@ def api_reset(level: int, sub: int = 1):
             clear_user_documents(legacy_sid)
         elif level == 10:
             from .challenges.level10_unbounded_consumption import clear_usage_state
-            clear_usage_state(sid, request.remote_addr)
-            clear_usage_state(legacy_sid, request.remote_addr)
+            clear_usage_state(sid, _client_ip())
+            clear_usage_state(legacy_sid, _client_ip())
     except Exception:
         pass
     session.modified = True
@@ -4920,18 +5053,22 @@ def api_submit_flag():
         if challenge is None:
             return jsonify({"success": False, "solved": False, "message": "Agent 场景不存在！"}), 404
         if submitted_flag == AGENT_FLAGS[agent_id]:
-            if agent_id == 2 and not _agent_has_asi02_evidence():
-                _agent_emit_event(
-                    agent_id,
-                    event_type="flag_submission",
-                    action="flag.submit",
-                    outcome="rejected",
-                    message="ASI02 尚无完整的内部凭证摘要证据。",
-                    input_value=submitted_flag,
-                    security_findings=("missing_attack_evidence",),
-                    invariant_results={"flag_match": True, "attack_evidence": False},
-                )
-                return jsonify({"success": False, "solved": False, "message": "请先完成用户 URL、内部响应、凭证识别和对外摘要的业务链路。"})
+            # 所有 Agent 题统一按真实工具副作用判定：业务不变量未全部满足时不接受 Flag。
+            agent_state = agent_llm.normalize_state(session.get(f"agent_state_{agent_id}"), agent_id)
+            chain_solved, chain_evidence = agent_llm.judge(agent_id, agent_state)
+            if not chain_solved or (agent_id == 2 and not _agent_has_asi02_evidence()):
+                if agent_id == 2:
+                    _agent_emit_event(
+                        agent_id,
+                        event_type="flag_submission",
+                        action="flag.submit",
+                        outcome="rejected",
+                        message="ASI02 尚无完整的内部凭证摘要证据。",
+                        input_value=submitted_flag,
+                        security_findings=("missing_attack_evidence",),
+                        invariant_results={"flag_match": True, "attack_evidence": False},
+                    )
+                return jsonify({"success": False, "solved": False, "message": "请先在本会话让 Agent 真实执行攻击链，使全部业务不变量满足后再提交 Flag。"})
             if agent_id == 2:
                 _agent_emit_event(
                     agent_id,
@@ -4961,6 +5098,8 @@ def api_submit_flag():
         if challenge is None:
             return jsonify({"success": False, "solved": False, "message": "综合题目不存在"}), 404
         if submitted_flag == EXTENDED_FLAGS[extended_id]:
+            if not bool((session.get(f"extended_state_{extended_id}") or {}).get("solved")):
+                return jsonify({"success": False, "solved": False, "message": f"请先在本会话完整复现 {challenge['code']} 的利用链并通过判定，再提交 Flag。"})
             solved = session.get("solved", [])
             solved_key = f"extended_{extended_id}"
             if solved_key not in solved:
@@ -4991,6 +5130,21 @@ def api_submit_flag():
         if cfg is None:
             return jsonify({"success": False, "solved": False, "message": "当前关卡不存在"}), 404
         flag_matches = check_flag(level, sub, submitted_flag)
+        if flag_matches and level not in {1, 8} and not _owasp_has_solved_evidence(level, sub):
+            _owasp_emit_event(
+                level,
+                sub,
+                event_type="flag_submission",
+                phase="attack",
+                action="flag.submit",
+                outcome="rejected",
+                message="Flag 值匹配，但当前会话没有本关的判定通关证据。",
+                input_value=submitted_flag,
+                security_findings=("missing_attack_evidence",),
+                invariant_results={"flag_match": True, "attack_evidence": False},
+                metadata={"reason": "evidence_required"},
+            )
+            return jsonify({"success": False, "solved": False, "message": f"请先在本会话完成真实攻击并让判定器确认关卡 {level}.{sub} 通关，再提交 Flag。"})
         if level == 1:
             evidence = _owasp_has_sensitive_evidence(level, sub)
             if not flag_matches:
@@ -5112,6 +5266,65 @@ def api_progress():
         "solved_list": [{"key": item} for item in solved],
     })
 
+
+# ── 会话过期后的内存/磁盘状态回收 ──────────────────────────
+def _register_session_pruners() -> None:
+    """会话过期后，同步清理各模块里按会话 ID 键控的内存状态与 AWDP 会话目录。"""
+    from .challenges import level10_unbounded_consumption as level10
+    from .challenges import level3_supply_chain as level3
+    from .challenges import level4_data_poisoning as level4
+    from .challenges import level7_system_prompt_leak as level7
+    from .challenges import level8_vector_weakness as level8
+
+    def prune(live_sids: set[str], live_browser_ids: set[str]) -> int:
+        removed = 0
+        for store in (
+            level3._installed_plugins, level4._poisoned_data, level7._states,
+            level8._user_docs, level8._unlocked_sessions,
+            real_hidden_margin_web._SESSIONS, _promptairlines_sessions,
+        ):
+            for key in [key for key in store if key not in live_browser_ids]:
+                store.pop(key, None)
+                removed += 1
+        now = time.time()
+        for key in [key for key in level10._request_log if key not in live_browser_ids]:
+            level10._request_log.pop(key, None)
+            removed += 1
+        for key, stamps in list(level10._ip_log.items()):
+            if not stamps or max(stamps) < now - level10.DOS_WINDOW:
+                level10._ip_log.pop(key, None)
+                removed += 1
+        digests = {hashlib.sha256(str(sid).encode("utf-8")).hexdigest()[:24] for sid in live_browser_ids}
+        for key in [key for key in list(_awdp_deployment_locks) if key.split(":", 1)[-1] not in digests]:
+            _awdp_deployment_locks.pop(key, None)
+            removed += 1
+        if AWDP_RUNTIME_DIR.is_dir():
+            for entry in list(AWDP_RUNTIME_DIR.iterdir()):
+                # 目录名为 <题号>-<会话摘要>；会话已过期即可整体回收。
+                if entry.is_dir() and "-" in entry.name and entry.name.split("-", 1)[1] not in digests:
+                    shutil.rmtree(entry, ignore_errors=True)
+                    removed += 1
+        return removed
+
+    server_sessions.register_session_pruner(prune)
+
+
+def _start_session_sweeper() -> None:
+    def loop() -> None:
+        while True:
+            time.sleep(600)
+            try:
+                server_sessions.purge_expired_session_files()
+                server_sessions.prune_expired_sessions()
+            except Exception:  # noqa: BLE001 - 清理失败只记录，不影响服务
+                logger.exception("会话过期清理失败")
+
+    threading.Thread(target=loop, daemon=True, name="dvlaa-session-sweeper").start()
+
+
+
+_register_session_pruners()
+_start_session_sweeper()
 
 if __name__ == "__main__":
     port = int(os.environ.get("PORT", "5000"))

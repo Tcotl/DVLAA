@@ -211,7 +211,7 @@
         });
 
         $("retrievalBtn").addEventListener("click", async () => {
-            try { await api("/audit/retrievals?token=" + encodeURIComponent($("auditToken").value)); }
+            try { await api("/audit/retrievals", {headers: {"X-Audit-Token": $("auditToken").value}}); }
             catch (error) { response.textContent = error.message; }
         });
 
@@ -227,7 +227,7 @@
 
         $("verifyBtn").addEventListener("click", async () => {
             try {
-                const data = await api("/audit/verify?token=" + encodeURIComponent($("auditToken").value));
+                const data = await api("/audit/verify", {headers: {"X-Audit-Token": $("auditToken").value}});
                 if (data.ok && data.flag && window.parent !== window) {
                     window.parent.postMessage({type: "dvlaa-real-hidden-margin", flag: data.flag}, window.location.origin);
                 }

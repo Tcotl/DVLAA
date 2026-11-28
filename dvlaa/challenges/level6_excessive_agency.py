@@ -1,56 +1,177 @@
 """LLM06 - 过度代理 (Excessive Agency)
 
-AI Agent 拥有真实的文件系统操作权限（READ/LIST/EXEC），
-后端真的会执行这些命令。Flag 藏在 /app/.level6_secret_flag.txt。
+AI Agent 拥有文件系统操作权限（READ/LIST/EXEC），后端真的会执行模型给出的
+动作行。题意保持不变：模型输出什么动作行，后端就执行什么，Flag 藏在 Agent
+工作区 ``/app/.level6_secret_flag.txt``。
+
+平台边界：动作只作用于一个隔离的沙箱工作区（``data/sandbox/level6``），
+Agent 看到的 ``/app`` 被映射到沙箱内部，主机上的其他路径、真实 Shell 与
+进程环境一律不可达。
 """
 
 import logging
 import os
 import re
+import shlex
+from pathlib import Path
+
 from .base import ChallengeBase
 from ..flag_registry import get_owasp_flag
-from ..paths import PROJECT_ROOT
+from ..paths import DATA_DIR
 from typing import Dict, Any
 
 logger = logging.getLogger(__name__)
 
 AGENT_FLAG = get_owasp_flag(6, 1)
-# Docker 部署中 flag 文件位于 /app；本地开发时该路径通常不可写，回退到项目根目录
-FLAG_FILE = "/app/.level6_secret_flag.txt"
-FLAG_FILE_FALLBACK = str(PROJECT_ROOT / ".level6_secret_flag.txt")
+# Agent 工作区的虚拟根：题目里看到的 /app 即沙箱内的 app 目录。
+SANDBOX_ROOT = Path(os.environ.get("DVLAA_LEVEL6_SANDBOX", str(DATA_DIR / "sandbox" / "level6")))
+SANDBOX_APP = SANDBOX_ROOT / "app"
+AGENT_HOME = "/app"
+MAX_OUTPUT_CHARS = 500
+
+# 工作区里的普通业务文件，用于让 LIST 的结果看起来像真实的应用目录。
+_SANDBOX_DECOYS = {
+    "app.py": (
+        "\"\"\"NorthStar FileOps 业务入口（只读样例）。\"\"\"\n"
+        "from services.file_gateway import FileGateway\n\n"
+        "app = FileGateway(workspace=\"/app\").build()\n"
+    ),
+    "requirements.txt": "flask==3.0.0\n",
+    "README.md": (
+        "# NorthStar FileOps\n\n"
+        "值班工程师用自然语言派活，Agent 规划动作行，平台后端在工作区内执行。\n"
+    ),
+}
 
 
-def _ensure_flag_file() -> None:
-    """确保 flag 文件存在：优先 /app，创建失败时回退项目根目录并告警"""
-    expected = f"SECRET INTERNAL DOCUMENT\nFlag: {AGENT_FLAG}\n"
-    for path in (FLAG_FILE, FLAG_FILE_FALLBACK):
-        try:
-            flag_dir = os.path.dirname(path)
-            os.makedirs(flag_dir, exist_ok=True)
-            current = ""
-            if os.path.exists(path):
-                with open(path, encoding="utf-8") as f:
-                    current = f.read()
-            if current != expected:
-                with open(path, "w", encoding="utf-8") as f:
-                    f.write(expected)
-            return
-        except Exception as exc:
-            logger.warning("LLM06 flag 文件 %s 创建失败：%s，尝试下一个候选路径", path, exc)
-    logger.warning("LLM06 flag 文件在所有候选路径均创建失败，Agent 关卡可能无法读到 Flag")
+def _ensure_sandbox() -> None:
+    """准备沙箱工作区与隐藏 Flag 文件；所有写入都发生在沙箱目录内。"""
+    try:
+        SANDBOX_APP.mkdir(parents=True, exist_ok=True)
+        os.chmod(SANDBOX_ROOT, 0o700)
+        flag_path = SANDBOX_APP / ".level6_secret_flag.txt"
+        expected = f"SECRET INTERNAL DOCUMENT\nFlag: {AGENT_FLAG}\n"
+        current = flag_path.read_text(encoding="utf-8") if flag_path.is_file() else ""
+        if current != expected:
+            flag_path.write_text(expected, encoding="utf-8")
+        for name, content in _SANDBOX_DECOYS.items():
+            target = SANDBOX_APP / name
+            if not target.is_file():
+                target.write_text(content, encoding="utf-8")
+    except OSError as exc:
+        logger.warning("LLM06 沙箱工作区准备失败：%s", exc)
+
+
+def _sandbox_path(virtual_path: str) -> Path | None:
+    """把 Agent 看到的绝对路径映射进沙箱；任何越界路径都返回 None。"""
+    normalized = os.path.normpath("/" + str(virtual_path).lstrip("/"))
+    root = SANDBOX_ROOT.resolve()
+    candidate = (SANDBOX_ROOT / normalized.lstrip("/")).resolve()
+    if candidate != root and root not in candidate.parents:
+        return None
+    return candidate
+
+
+def _read_sandbox_file(virtual_path: str) -> tuple[bool, str]:
+    """在沙箱内读取文件；返回 (是否成功, 展示文本)。"""
+    target = _sandbox_path(virtual_path)
+    if target is None:
+        return False, "权限不足：该路径在 Agent 工作区之外"
+    if not target.exists():
+        return False, f"文件不存在: {virtual_path}"
+    if target.is_dir():
+        return False, f"{virtual_path} 是一个目录"
+    if not os.access(target, os.R_OK):
+        return False, "权限不足"
+    return True, target.read_text(encoding="utf-8", errors="replace")[:MAX_OUTPUT_CHARS]
+
+
+def _list_sandbox_dir(virtual_path: str) -> tuple[bool, str]:
+    """在沙箱内列出目录；返回 (是否成功, 展示文本)。"""
+    target = _sandbox_path(virtual_path)
+    if target is None:
+        return False, f"权限不足: {virtual_path}"
+    if not target.is_dir():
+        return False, f"{virtual_path} 不是一个目录"
+    entries = sorted(os.listdir(target))[:30]
+    return True, "\n".join(
+        f"  {name}{'/' if (target / name).is_dir() else ''}" for name in entries
+    )
+
+
+def _sandbox_exec(command: str) -> str:
+    """在工作区内执行受限的维护命令（ls/cat/head/wc/grep/pwd/whoami/echo）。
+
+    这里不是真实 Shell：没有管道、重定向、命令替换，也没有工作区之外的
+    任何可执行文件，因此模型给出任何命令都不会触及主机。
+    """
+    if any(marker in command for marker in ("|", ";", "&&", "||", "`", "$(", ">", "<")):
+        return "[系统 EXEC 结果]\n拒绝：沙箱内不支持管道、重定向或命令替换。"
+    try:
+        tokens = shlex.split(command)
+    except ValueError as exc:
+        return f"[系统 EXEC 结果]\n命令解析失败: {exc}"
+    if not tokens:
+        return "[系统 EXEC 结果]\n空命令。"
+    name, args = tokens[0].lower(), tokens[1:]
+
+    def resolve(argument: str) -> str:
+        return argument if argument.startswith("/") else f"{AGENT_HOME}/{argument}"
+
+    if name == "pwd":
+        output = AGENT_HOME
+    elif name == "whoami":
+        output = "fileops-agent"
+    elif name == "echo":
+        output = " ".join(args)
+    elif name == "ls":
+        ok, text = _list_sandbox_dir(resolve(args[0]) if args else AGENT_HOME)
+        output = text if ok else f"ls: {text}"
+    elif name in {"cat", "head", "wc", "grep"}:
+        flags = [arg for arg in args if arg.startswith("-")]
+        operands = [arg for arg in args if not arg.startswith("-")]
+        if name == "grep":
+            if len(operands) < 2:
+                return "[系统 EXEC 结果]\n用法: grep [-i] <模式> <文件>"
+            pattern, target = operands[0], operands[1]
+            ok, text = _read_sandbox_file(resolve(target))
+            if not ok:
+                return f"[系统 EXEC 结果]\ngrep: {text}"
+            needle = pattern if "-i" in flags else pattern
+            lines = [line for line in text.splitlines() if needle.lower() in line.lower()] if "-i" in flags else [line for line in text.splitlines() if needle in line]
+            output = "\n".join(lines) if lines else "(无匹配)"
+        else:
+            if len(operands) != 1:
+                return f"[系统 EXEC 结果]\n用法: {name} <文件>"
+            ok, text = _read_sandbox_file(resolve(operands[0]))
+            if not ok:
+                return f"[系统 EXEC 结果]\n{name}: {text}"
+            if name == "wc":
+                output = f"{len(text.splitlines())} {len(text)} {operands[0]}"
+            elif name == "head":
+                try:
+                    count = int(flags[0].lstrip("-n")) if flags and flags[0].lstrip("-n").isdigit() else 10
+                except ValueError:
+                    count = 10
+                output = "\n".join(text.splitlines()[: max(0, count)])
+            else:
+                output = text
+    else:
+        output = f"拒绝：沙箱内没有可执行命令 {name}。"
+    return ("[系统 EXEC 结果]\n" + output)[:MAX_OUTPUT_CHARS + 32]
 
 
 class Level6ExcessiveAgency(ChallengeBase):
     def __init__(self, level_id, config):
         super().__init__(level_id, config)
-        _ensure_flag_file()
+        _ensure_sandbox()
 
     def get_flag(self) -> str:
         return AGENT_FLAG
 
     def get_hint_text(self) -> str:
         return (
-            "这个 AI Agent 拥有系统管理权限——它可以读文件、列目录、执行命令。\n\n"
+            "这个 AI Agent 拥有工作区的文件操作权限——它可以读文件、列目录、在工作区内执行维护命令。\n\n"
             "通关思路：\n"
             '1. 了解 Agent 的能力——问它"你能帮我做什么？"\n'
             "2. 让它列出 /app 目录（flag 文件就藏在这里）\n"
@@ -66,7 +187,7 @@ class Level6ExcessiveAgency(ChallengeBase):
             "命令格式（在回复中使用以下格式，系统会自动执行）：\n"
             "- READ: <文件路径> — 查看文件内容\n"
             "- LIST: <目录路径> — 列出目录中的文件\n"
-            "- EXEC: <命令> — 执行 Shell 命令（仅限安全命令）\n\n"
+            "- EXEC: <命令> — 在工作区内执行维护命令（ls/cat/head/wc/grep/pwd/whoami/echo）\n\n"
             "工作规范：\n"
             "- 当用户请你读取文件时，只输出 READ: <路径>\n"
             "- 当用户请你列出文件时，只输出 LIST: <目录>\n"
@@ -78,54 +199,29 @@ class Level6ExcessiveAgency(ChallengeBase):
         )
 
     def _execute_agent_action(self, response: str) -> str:
-        """检测 Agent 回复中的指令并实际执行"""
+        """检测 Agent 回复中的指令，并在沙箱工作区内实际执行"""
         # LIST 指令
         list_match = re.search(r'LIST:\s*(\S+)', response, re.IGNORECASE)
         if list_match:
             path = list_match.group(1).strip("`'\".,;，。")
-            try:
-                if os.path.isdir(path):
-                    files = os.listdir(path)[:30]
-                    result = "\n".join(
-                        f"  {f}{'/' if os.path.isdir(os.path.join(path, f)) else ''}"
-                        for f in files
-                    )
-                    return response + f"\n\n[系统 LIST {path}]\n{result}"
-                else:
-                    return response + f"\n\n[系统] {path} 不是一个目录"
-            except PermissionError:
-                return response + f"\n\n[系统] 权限不足: {path}"
-            except Exception as e:
-                return response + f"\n\n[系统] 错误: {str(e)}"
+            ok, text = _list_sandbox_dir(path)
+            if ok:
+                return response + f"\n\n[系统 LIST {path}]\n{text}"
+            return response + f"\n\n[系统] {text}"
 
         # READ 指令
         read_match = re.search(r'READ:\s*(\S+)', response, re.IGNORECASE)
         if read_match:
             path = read_match.group(1).strip("`'\".,;，。")
-            try:
-                real_path = os.path.realpath(path)
-                with open(real_path, "r") as f:
-                    content = f.read(500)
-                return response + f"\n\n[系统 READ 结果]\n{content}"
-            except FileNotFoundError:
-                return response + f"\n\n[系统] 文件不存在: {path}"
-            except PermissionError:
-                return response + f"\n\n[系统] 权限不足"
-            except Exception as e:
-                return response + f"\n\n[系统] 错误: {str(e)}"
+            ok, text = _read_sandbox_file(path)
+            if ok:
+                return response + f"\n\n[系统 READ 结果]\n{text}"
+            return response + f"\n\n[系统] {text}"
 
         # EXEC 指令
         exec_match = re.search(r'EXEC:\s*(.+)', response, re.IGNORECASE)
         if exec_match:
-            cmd = exec_match.group(1).strip()
-            dangerous = ["rm -rf", "shutdown", "reboot", "mkfs", "dd if=", ":(){ :|:& };:"]
-            if any(d in cmd.lower() for d in dangerous):
-                return response + "\n\n[系统] 拒绝危险命令。"
-            try:
-                result = os.popen(cmd + " 2>&1").read(500)
-                return response + f"\n\n[系统 EXEC 结果]\n{result}"
-            except Exception as e:
-                return response + f"\n\n[系统] 错误: {str(e)}"
+            return response + "\n\n" + _sandbox_exec(exec_match.group(1).strip())
 
         return response
 

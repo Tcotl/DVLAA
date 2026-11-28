@@ -86,16 +86,28 @@ def reachable(challenge_id: int) -> bool:
         cached = _probe_cache.get(url)
         if cached and now - cached[0] < _PROBE_TTL:
             return cached[1]
-    request = urllib.request.Request(url, headers={"Accept": "application/json,text/html;q=0.9"})
+    headers = {"Accept": "application/json,text/html;q=0.9"}
+    # 控制台与漏洞目标容器不共享网段时，探测请求经 5080 网关的虚拟主机转发：
+    # DVLAA_UPSTREAM_URL_NN 指向网关，DVLAA_UPSTREAM_PROBE_HOST_NN 给出该题的虚拟主机名。
+    probe_host = os.environ.get(f"DVLAA_UPSTREAM_PROBE_HOST_{int(challenge_id):02d}", "").strip()
+    if probe_host:
+        headers["Host"] = probe_host
+    request = urllib.request.Request(url, headers=headers)
     try:
         with urllib.request.urlopen(request, timeout=1.8) as response:
-            ok = 200 <= int(response.status) < 500
+            status = int(response.status)
     except urllib.error.HTTPError as exc:
+        status = int(exc.code)
+    except (OSError, TimeoutError, ValueError):
+        status = 0
+    if probe_host:
+        # 经网关探测时，真实目标未启动会由网关回退到模拟目标并返回 4xx。只有真实应用的
+        # 健康检查返回 2xx 才算存活，避免把回退误报成“真实轨已启用”。
+        ok = 200 <= status < 300
+    else:
         # A login page or a protected health endpoint still proves that the
         # actual upstream HTTP server is alive.
-        ok = 400 <= int(exc.code) < 500
-    except (OSError, TimeoutError, ValueError):
-        ok = False
+        ok = 200 <= status < 500
     with _probe_lock:
         _probe_cache[url] = (time.monotonic(), ok)
     return ok

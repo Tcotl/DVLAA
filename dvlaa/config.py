@@ -3,7 +3,8 @@
 import os
 import secrets
 
-from .paths import FLAGS_FILE, PROJECT_ROOT
+from . import flag_registry
+from .paths import PROJECT_ROOT
 
 
 def _load_dotenv():
@@ -348,12 +349,8 @@ def get_all_challenges() -> list:
     Returns:
         [{level, sub, owasp_id, name, sub_name, description, difficulty, icon, solved_key}, ...]
     """
-    from pathlib import Path
-    import json
     from .content.writeup_details import TOP10_COURSEWARE
-    flags_file = FLAGS_FILE
-    with open(flags_file, "r", encoding="utf-8") as f:
-        flags = json.load(f)
+    flags = flag_registry.all_data()
 
     result = []
     for challenge in CHALLENGES:

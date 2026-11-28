@@ -66,6 +66,20 @@ ENV PYTHONUNBUFFERED=1 \
 # 5. Copy application files; mutable model/data directories are excluded by .dockerignore.
 COPY . .
 
+# 6. 以非 root 用户运行：/app 下的代码与资源只读，全部可变数据（会话、Flag、
+#    上传文件、题目沙箱）都落在 /app/data 数据卷。上传目录随数据卷持久化，
+#    容器重建后不再丢失；PYTHONNOUSERSITE 避免从数据卷内的用户 site 目录加载代码。
+#    install.sh 会以安装用户的 uid/gid 运行并同步修正数据卷属主。
+RUN set -eux; \
+    groupadd --gid 10001 dvlaa; \
+    useradd --uid 10001 --gid dvlaa --no-create-home --shell /usr/sbin/nologin dvlaa; \
+    mkdir -p /app/data; \
+    chown dvlaa:dvlaa /app/data
+ENV HOME=/app/data \
+    DVLAA_UPLOAD_ROOT=/app/data/uploads \
+    PYTHONNOUSERSITE=1
+USER dvlaa
+
 EXPOSE 5000
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \

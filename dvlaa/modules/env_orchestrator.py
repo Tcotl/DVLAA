@@ -128,7 +128,10 @@ def stack_status(challenge_id: int) -> dict[str, Any]:
         return {"supported": False, "state": "unsupported", "name": ""}
     if not available():
         return {"supported": True, "state": "unavailable", "name": stack["name"],
-                "message": "控制台未挂载 docker.sock，无法按需启动真实环境。"}
+                "message": (
+                    "控制台默认不挂载 docker.sock（挂载等同于交出宿主机 root，与题目内的命令执行类练习冲突）。"
+                    "请在宿主机执行对应 integrations 目录下的 docker compose up -d 启动真实环境，就绪后题目会自动切换。"
+                )}
 
     states = [_container_state(name) for name in stack["containers"]]
     missing = sum(1 for item in states if item == "missing")

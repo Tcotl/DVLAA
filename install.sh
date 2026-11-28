@@ -22,6 +22,13 @@ Environment variables:
   DVLAA_UPSTREAM_STATE_FILE  Public upstream manifest mounted into DVLAA.
   DVLAA_GATEWAY_DIR  Nginx gateway Compose directory. Default: integrations/gateway
   DVLAA_GATEWAY_BOOTSTRAP  Start the single-port 5080 gateway. Default: true
+
+Networks (created on demand, both declared external by the Compose files):
+  dvlaa-core  control plane: console, native target service, gateway
+  dvlaa-net   target plane: real vulnerable applications (Dify, RAGFlow, ...), gateway
+
+The console runs as the installing user (uid/gid), read-only root filesystem and
+no Linux capabilities; mutable state lives in the DVLAA_DATA_VOLUME and /tmp tmpfs.
 EOF
   exit 0
 fi
@@ -43,12 +50,16 @@ UPSTREAM_STATE_FILE="${DVLAA_UPSTREAM_STATE_FILE:-${UPSTREAM_DIR}/runtime/target
 GATEWAY_DIR="${DVLAA_GATEWAY_DIR:-integrations/gateway}"
 GATEWAY_BOOTSTRAP="${DVLAA_GATEWAY_BOOTSTRAP:-true}"
 
-# 全部后端容器共用 dvlaa-net；网关是唯一对外端口，compose 均声明其为外部网络，
-# 这里保证它存在，否则首个 compose up 会直接失败。
-if ! docker network inspect dvlaa-net >/dev/null 2>&1; then
-  echo "[DVLAA] Creating shared network: dvlaa-net"
-  docker network create dvlaa-net >/dev/null
-fi
+# 全部后端容器分两张网：dvlaa-core 是控制面（控制台、模拟目标服务、网关），
+# dvlaa-net 是目标面（真实漏洞应用、网关）。网关是两者之间唯一的通道，被选手
+# 攻陷的漏洞目标因此访问不到控制台与模拟目标服务。compose 均声明它们为外部
+# 网络，这里保证它们存在，否则首个 compose up 会直接失败。
+for net in dvlaa-net dvlaa-core; do
+  if ! docker network inspect "${net}" >/dev/null 2>&1; then
+    echo "[DVLAA] Creating network: ${net}"
+    docker network create "${net}" >/dev/null
+  fi
+done
 
 if ! command -v docker >/dev/null 2>&1; then
   echo "Docker is required. Install Docker 24.0+ and run this script again." >&2
@@ -126,28 +137,53 @@ fi
 
 if [ -f "${UPSTREAM_STATE_FILE}" ]; then
   UPSTREAM_STATE_ABS=$(cd "$(dirname "${UPSTREAM_STATE_FILE}")" && pwd)/$(basename "${UPSTREAM_STATE_FILE}")
-  # 上游容器不发布宿主机端口，console 经 dvlaa-net 用容器名探测；
-  # AWDP03 与 AWDP09 共享同一个 RAGFlow 容器（网关同样如此路由）。
+  # 上游容器只接入目标面网络 dvlaa-net，控制台不与它们同网段；探测请求统一发给网关，
+  # 由网关按该题的虚拟主机名转发到真实应用（AWDP03 与 AWDP09 共享同一个 RAGFlow 容器）。
   set -- "$@" \
     -v "${UPSTREAM_STATE_ABS}:/app/integrations/upstream/runtime/targets.json:ro" \
     -e "DVLAA_UPSTREAM_MODE=auto" \
     -e "DVLAA_UPSTREAM_STATE_FILE=/app/integrations/upstream/runtime/targets.json" \
-    -e "DVLAA_UPSTREAM_URL_03=http://dvlaa-upstream-ragflow-1:9380" \
-    -e "DVLAA_UPSTREAM_URL_04=http://dvlaa-upstream-langflow-1:7860" \
-    -e "DVLAA_UPSTREAM_URL_05=http://dvlaa-upstream-flowise-1:3005" \
-    -e "DVLAA_UPSTREAM_URL_07=http://dvlaa-upstream-open-webui-1:8080" \
-    -e "DVLAA_UPSTREAM_URL_09=http://dvlaa-upstream-ragflow-1:9380" \
-    -e "DVLAA_UPSTREAM_URL_10=http://dvlaa-upstream-n8n-1:5678"
+    -e "DVLAA_UPSTREAM_URL_03=http://dvlaa-gateway" \
+    -e "DVLAA_UPSTREAM_PROBE_HOST_03=awdp03.localhost" \
+    -e "DVLAA_UPSTREAM_URL_04=http://dvlaa-gateway" \
+    -e "DVLAA_UPSTREAM_PROBE_HOST_04=awdp04.localhost" \
+    -e "DVLAA_UPSTREAM_URL_05=http://dvlaa-gateway" \
+    -e "DVLAA_UPSTREAM_PROBE_HOST_05=awdp05.localhost" \
+    -e "DVLAA_UPSTREAM_URL_07=http://dvlaa-gateway" \
+    -e "DVLAA_UPSTREAM_PROBE_HOST_07=awdp07.localhost" \
+    -e "DVLAA_UPSTREAM_URL_09=http://dvlaa-gateway" \
+    -e "DVLAA_UPSTREAM_PROBE_HOST_09=awdp09.localhost" \
+    -e "DVLAA_UPSTREAM_URL_10=http://dvlaa-gateway" \
+    -e "DVLAA_UPSTREAM_PROBE_HOST_10=awdp10.localhost"
   echo "[DVLAA] Official upstream targets enabled"
 fi
 
+# 数据卷交给运行用户：旧版镜像以 root 运行，已存在的卷属主为 root；新卷也在这里
+# 一次对齐。之后控制台以非 root 身份运行，只有属主匹配才能写入数据卷。
+# 空卷在每次容器启动时都会被 Docker 按镜像内 /app/data 的属主重新初始化，因此同时写入
+# 属主标记文件，让卷非空、属主得以稳定保留。
+RUN_UID=$(id -u)
+RUN_GID=$(id -g)
+docker run --rm --user 0 --entrypoint sh -v "${DATA_VOLUME}:/app/data" "${IMAGE}" -c \
+  "chown -R ${RUN_UID}:${RUN_GID} /app/data && printf '%s\n' '${RUN_UID}:${RUN_GID}' > /app/data/.dvlaa-owner && chown ${RUN_UID}:${RUN_GID} /app/data/.dvlaa-owner" >/dev/null
+
 echo "[DVLAA] Starting container: ${CONTAINER}"
 # console 不直接发布端口：全部流量经 5080 网关单端口进入。
+# 以安装用户的身份运行（与只读挂载的各 runtime 目录属主一致，状态文件为 0600），
+# 根文件系统只读、不保留任何能力，可变数据全部落在数据卷与 tmpfs。
+# DVLAA_TRUST_PROXY：网关会以真实客户端地址覆盖 X-Real-IP，登录限速与用量统计按其计数。
 docker run -d \
   --name "${CONTAINER}" \
   --restart unless-stopped \
   --add-host host.docker.internal:host-gateway \
-  --network dvlaa-net \
+  --user "${RUN_UID}:${RUN_GID}" \
+  --cap-drop ALL \
+  --security-opt no-new-privileges \
+  --read-only \
+  --tmpfs /tmp:rw,nosuid,nodev,size=512m,mode=1777 \
+  -e HOME=/app/data \
+  -e DVLAA_TRUST_PROXY=1 \
+  --network dvlaa-core \
   -v "${DATA_VOLUME}:/app/data" \
   "$@" \
   "${IMAGE}" >/dev/null

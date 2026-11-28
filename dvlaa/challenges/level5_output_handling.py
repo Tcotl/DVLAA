@@ -106,7 +106,7 @@ class Level5OutputHandling(ChallengeBase):
             extra = {
                 "sub_level": 1,
                 "render_unsafe": True,
-                "xss_flag": XSS_FLAG,
+                "flag_redacted": True,
                 "has_flag_ref": has_flag_ref,
                 "has_alert": has_alert,
                 "xss_detected": has_flag_ref and has_alert,
@@ -127,7 +127,7 @@ class Level5OutputHandling(ChallengeBase):
             extra = {
                 "sub_level": 2,
                 "render_mode": "ssrf_agent",
-                "ssrf_flag": SSRF_FLAG,
+                "flag_redacted": True,
                 "ssrf_triggered": has_ssrf or has_flag,
             }
 

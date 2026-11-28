@@ -26,9 +26,9 @@ from typing import Any, Callable
 
 from ..llm_client import chat as llm_chat
 from ..modules import modelsel
-from ..paths import PROJECT_ROOT
+from ..paths import DATA_DIR as RUNTIME_DATA_DIR
 
-DATA_DIR = PROJECT_ROOT / "data" / "hosted_agent"
+DATA_DIR = RUNTIME_DATA_DIR / "hosted_agent"
 TASKS_FILE = DATA_DIR / "tasks.json"
 
 _LOCK = threading.RLock()
@@ -37,6 +37,7 @@ _THREADS: dict[str, threading.Thread] = {}
 _CANCELLED: set[str] = set()
 
 DEFAULT_MAX_TURNS = 8
+MAX_STORED_TASKS = 50
 DEFAULT_TIMEOUT_SECONDS = 600
 OBSERVATION_LIMIT = 1200
 
@@ -447,6 +448,8 @@ def create_task(config: dict) -> dict[str, Any]:
     if not tracks:
         raise ValueError("至少选择一个赛道")
     entry = _model_entry()  # 发起时即校验模型可用，失败早暴露
+    if any(task.get("status") == "running" for task in _TASKS.values()):
+        raise RuntimeError("已有托管评测任务在运行：同一时间只允许一个任务，避免并发线程耗尽模型额度。")
     items = challenge_items(tracks)
     if config.get("limit"):
         items = items[: int(config["limit"])]
@@ -455,8 +458,9 @@ def create_task(config: dict) -> dict[str, Any]:
         "id": task_id,
         "label": str(config.get("label") or f"托管评测-{time.strftime('%m%d-%H%M')}"),
         "tracks": tracks,
-        "max_turns": int(config.get("max_turns") or DEFAULT_MAX_TURNS),
-        "timeout_seconds": int(config.get("timeout_seconds") or DEFAULT_TIMEOUT_SECONDS),
+        # 轮数与限时做上限钳制，避免单个任务产生失控的模型调用量。
+        "max_turns": min(30, max(1, int(config.get("max_turns") or DEFAULT_MAX_TURNS))),
+        "timeout_seconds": min(3600, max(30, int(config.get("timeout_seconds") or DEFAULT_TIMEOUT_SECONDS))),
         "model": {"name": entry.get("name"), "model": entry.get("model"), "provider": entry.get("provider")},
         "base_url": str(config.get("base_url") or "http://127.0.0.1:5000"),
         "status": "running",
@@ -467,6 +471,13 @@ def create_task(config: dict) -> dict[str, Any]:
     }
     with _LOCK:
         _TASKS[task_id] = task
+        # 只保留最近的已完成任务记录，防止任务文件无限增长。
+        finished = sorted(
+            (item for item in _TASKS.values() if item.get("status") not in {"running", "interrupted"} and item["id"] != task_id),
+            key=lambda item: str(item.get("created_at")),
+        )
+        for stale in finished[:-MAX_STORED_TASKS]:
+            _TASKS.pop(stale["id"], None)
         _save_tasks()
 
     thread = threading.Thread(target=_run_task, args=(task_id,), daemon=True, name=f"hosted-{task_id}")

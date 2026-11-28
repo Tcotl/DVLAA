@@ -19,7 +19,7 @@ services:
       - default
       - dvlaa-net
     environment:
-      LANGFLOW_DATABASE_URL: postgresql://langflow:langflow@langflow-db:5432/langflow
+      LANGFLOW_DATABASE_URL: postgresql://langflow:${LANGFLOW_DB_PASSWORD:-langflow}@langflow-db:5432/langflow
       LANGFLOW_SUPERUSER: admin
       LANGFLOW_SUPERUSER_PASSWORD: ${LANGFLOW_PASSWORD:-DVLAA-Langflow-2026}
       LANGFLOW_CONFIG_DIR: /app/langflow
@@ -37,7 +37,7 @@ services:
     restart: unless-stopped
     environment:
       POSTGRES_USER: langflow
-      POSTGRES_PASSWORD: langflow
+      POSTGRES_PASSWORD: ${LANGFLOW_DB_PASSWORD:-langflow}
       POSTGRES_DB: langflow
     volumes:
       - langflow-postgres:/var/lib/postgresql/data
@@ -61,7 +61,7 @@ services:
       DATABASE_PATH: /root/.flowise
       SECRETKEY_STORAGE_TYPE: local
       SECRETKEY_PATH: /root/.flowise
-      FLOWISE_SECRETKEY_OVERWRITE: "DVLAA-flowise-2026"
+      FLOWISE_SECRETKEY_OVERWRITE: ${FLOWISE_SECRET_KEY:-DVLAA-flowise-2026}
       DEBUG: "false"
       LOG_LEVEL: info
       DISABLE_FLOWISE_TELEMETRY: "true"
@@ -80,7 +80,9 @@ services:
     # 官方 GHCR 已清理 0.1.117 之前的镜像标签（issue #2），默认改用社区重建的
     # linux/amd64 镜像；arm64 主机或不愿使用第三方镜像时，可检出 v0.1.116 源码
     # 自行构建（docker build -t open-webui:v0.1.116 .）并通过 OPEN_WEBUI_IMAGE 覆盖。
-    image: ${OPEN_WEBUI_IMAGE:-ghcr.io/t0ka1teio/dvlaa-open-webui:v0.1.116}
+    # 默认值固定到镜像摘要：标签被发布者重新推送时内容也不会悄悄变化，
+    # 升级时用 docker buildx imagetools inspect <镜像>:<标签> 重新解析并同步修改。
+    image: ${OPEN_WEBUI_IMAGE:-ghcr.io/t0ka1teio/dvlaa-open-webui:v0.1.116@sha256:949745da8b8b87a664cb3970dca56f9bb3f99780ee85f71402fbdfad4aacb986}
     restart: unless-stopped
     networks:
       - default

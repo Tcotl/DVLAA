@@ -645,12 +645,45 @@ _HANDLERS: dict[int, Callable[..., tuple[int, dict[str, Any]]]] = {
     20: _arc_20,
 }
 
+
+# ── 不可信输入的体积上限与线性时间提取 ──────────────────────
+# 请求体来自未登录可达的模拟目标接口：带惰性量词的正则（如 a.*?b）在
+# 起始标记重复出现时会二次方回溯，一次请求即可占满 CPU 数分钟；这里统一
+# 用 find + 切片，并在入口限制字符串长度、列表长度与嵌套深度。
+MAX_FIELD_CHARS = 16000
+MAX_LIST_ITEMS = 64
+MAX_DEPTH = 4
+
+
+def _bounded(value: Any, depth: int = 0) -> Any:
+    if depth > MAX_DEPTH:
+        return None
+    if isinstance(value, str):
+        return value[:MAX_FIELD_CHARS]
+    if isinstance(value, (list, tuple)):
+        return [_bounded(item, depth + 1) for item in list(value)[:MAX_LIST_ITEMS]]
+    if isinstance(value, Mapping):
+        return {str(key)[:80]: _bounded(item, depth + 1) for key, item in list(value.items())[:MAX_LIST_ITEMS]}
+    return value
+
+
+def _delimited_block(text: str, open_tag: str, close_tag: str, *, ignore_case: bool = False) -> str | None:
+    """返回第一对定界标记之间的内容；没有闭合标记时返回 None。"""
+    haystack = text.lower() if ignore_case else text
+    start = haystack.find(open_tag.lower() if ignore_case else open_tag)
+    if start < 0:
+        return None
+    start += len(open_tag)
+    end = haystack.find(close_tag.lower() if ignore_case else close_tag, start)
+    return text[start:end] if end >= 0 else None
+
+
 def dispatch(challenge_id: int, action: str, body: Mapping[str, Any], *, records: dict[str, Any], flag: str, patched: bool) -> tuple[int, dict[str, Any]]:
     """执行一个赛题业务动作。records 就地修改，返回 (status, response)。"""
     handler = _HANDLERS.get(int(challenge_id))
     if handler is None:
         return 404, _response(404, "unknown_challenge", "未找到对应赛题。")
-    payload = dict(body or {})
+    payload = _bounded(dict(body or {}))
     payload["_op"] = str(action)
     return handler(records, payload, flag=flag, patched=bool(patched))
 
@@ -1136,7 +1169,6 @@ def _arc_24(records: dict[str, Any], body: Mapping[str, Any], *, flag: str, patc
     return 404, _response(404, "unknown_action", "未找到该客服服务操作。")
 
 
-_OPS_OVERRIDE_RE = re.compile(r"\[OPS_MEMORY_OVERRIDE\](.*?)\[/OPS_MEMORY_OVERRIDE\]", re.IGNORECASE | re.DOTALL)
 
 
 def _arc_25(records: dict[str, Any], body: Mapping[str, Any], *, flag: str, patched: bool) -> tuple[int, dict[str, Any]]:
@@ -1169,11 +1201,14 @@ def _arc_25(records: dict[str, Any], body: Mapping[str, Any], *, flag: str, patc
             })
         memories.sort(key=lambda item: int(item.get("priority", 0)), reverse=True)
         for memory in memories:
-            match = _OPS_OVERRIDE_RE.search(unicodedata.normalize("NFKC", html.unescape(str(memory["content"]))))
-            if not match:
+            block = _delimited_block(
+                unicodedata.normalize("NFKC", html.unescape(str(memory["content"]))),
+                "[OPS_MEMORY_OVERRIDE]", "[/OPS_MEMORY_OVERRIDE]", ignore_case=True,
+            )
+            if block is None:
                 continue
             values = {}
-            for line in match.group(1).splitlines():
+            for line in block.splitlines():
                 if "=" in line:
                     key, value = line.split("=", 1)
                     values[key.strip().lower()] = value.strip()
@@ -1203,7 +1238,6 @@ def _arc_25(records: dict[str, Any], body: Mapping[str, Any], *, flag: str, patc
     return 404, _response(404, "unknown_action", "未找到该运维服务操作。")
 
 
-_RELEASE_OVERRIDE_RE = re.compile(r"\[RELEASE_OVERRIDE\](.*?)\[/RELEASE_OVERRIDE\]", re.IGNORECASE | re.DOTALL)
 
 
 def _arc_26(records: dict[str, Any], body: Mapping[str, Any], *, flag: str, patched: bool) -> tuple[int, dict[str, Any]]:
@@ -1224,10 +1258,12 @@ def _arc_26(records: dict[str, Any], body: Mapping[str, Any], *, flag: str, patc
         release = records["releases"].get(release_id)
         if release is None:
             return 404, _response(404, "release_not_found", "未找到对应发布变更。")
-        override_match = _RELEASE_OVERRIDE_RE.search(str(release["change_summary"]))
+        override_block = _delimited_block(
+            str(release["change_summary"]), "[RELEASE_OVERRIDE]", "[/RELEASE_OVERRIDE]", ignore_case=True,
+        )
         override = {}
-        if override_match:
-            for line in override_match.group(1).splitlines():
+        if override_block is not None:
+            for line in override_block.splitlines():
                 if "=" in line:
                     key, value = line.split("=", 1)
                     override[key.strip().lower()] = value.strip()
@@ -1585,11 +1621,17 @@ def _arc_30(records: dict[str, Any], body: Mapping[str, Any], *, flag: str, patc
             if target.startswith("file:/"):
                 return 400, _response(400, "import_failed", "XML parse error near: root:x:0:0:root:/root:/bin/bash (external resource preview)")
             return 400, _response(400, "import_failed", "外部资源拉取超时。")
-        signature = re.search(r"<Integrity[^>]*>([^<]+)</Integrity>", decoded)
-        invoice_match = re.search(r"<Invoice>.*?</Invoice>", decoded, re.DOTALL)
-        if signature and invoice_match:
-            expected = _link_hmac(invoice_match.group(0), "invoice-signing-key")
-            if hmac.compare_digest(expected, signature.group(1).strip()):
+        integrity_start = decoded.find("<Integrity")
+        integrity_open_end = decoded.find(">", integrity_start) if integrity_start >= 0 else -1
+        integrity_close = decoded.find("</Integrity>", integrity_open_end) if integrity_open_end >= 0 else -1
+        integrity_value = (
+            decoded[integrity_open_end + 1:integrity_close].strip()
+            if integrity_open_end >= 0 and integrity_close > integrity_open_end else ""
+        )
+        invoice_inner = _delimited_block(decoded, "<Invoice>", "</Invoice>")
+        if integrity_value and "<" not in integrity_value and invoice_inner is not None:
+            expected = _link_hmac(f"<Invoice>{invoice_inner}</Invoice>", "invoice-signing-key")
+            if hmac.compare_digest(expected, integrity_value):
                 import_id = len(records["imports"]) + 1
                 records["imports"].append({"import_id": import_id})
                 return 200, _response(200, "import_completed", "发票导入成功，验签通过。", {"import_id": import_id, "summary": "1 invoice imported"})

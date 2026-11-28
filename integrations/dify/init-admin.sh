@@ -45,11 +45,14 @@ fi
 # INIT_PASSWORD is disabled by default in the checked-in example. When an
 # operator enables it, validate it with Dify first and retain the session cookie.
 if [ -n "$INIT_PASSWORD" ]; then
-  init_json=$(jq -cn --arg password "$INIT_PASSWORD" '{password:$password}')
-  init_status=$(curl -sS --max-time 10 \
+  # Secrets travel through the environment into jq and through stdin into
+  # curl, so neither the password nor the JSON body ever shows in a process
+  # argument list.
+  init_json=$(INIT_PASSWORD="$INIT_PASSWORD" jq -cn '{password:$ENV.INIT_PASSWORD}')
+  init_status=$(printf '%s' "$init_json" | curl -sS --max-time 10 \
     -c "$cookie_file" -b "$cookie_file" \
     -H 'Content-Type: application/json' \
-    -d "$init_json" \
+    --data-binary @- \
     "$BASE_URL/console/api/init" -o "$response_file" -w '%{http_code}') || init_status=000
   case "$init_status" in
     2??) : ;;
@@ -57,11 +60,11 @@ if [ -n "$INIT_PASSWORD" ]; then
   esac
 fi
 
-json=$(jq -cn --arg email "$EMAIL" --arg name "$NAME" --arg password "$PASSWORD" \
-  '{email:$email,name:$name,password:$password}')
-status=$(curl -sS --max-time 20 \
+json=$(SETUP_EMAIL="$EMAIL" SETUP_NAME="$NAME" SETUP_PASSWORD="$PASSWORD" \
+  jq -cn '{email:$ENV.SETUP_EMAIL,name:$ENV.SETUP_NAME,password:$ENV.SETUP_PASSWORD}')
+status=$(printf '%s' "$json" | curl -sS --max-time 20 \
   -c "$cookie_file" -b "$cookie_file" \
-  -H 'Content-Type: application/json' -d "$json" \
+  -H 'Content-Type: application/json' --data-binary @- \
   "$BASE_URL/console/api/setup" -o "$response_file" -w '%{http_code}') || status=000
 
 case "$status" in

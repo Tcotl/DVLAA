@@ -4,7 +4,8 @@ WORKDIR /app
 COPY target_server.py /app/target_server.py
 COPY finals_core.py /app/finals_core.py
 COPY product_skins /app/product_skins
-RUN mkdir -p /app/runtime && chmod 700 /app/runtime
+COPY entrypoint.sh /app/entrypoint.sh
+RUN mkdir -p /app/runtime && chmod 700 /app/runtime && chmod 755 /app/entrypoint.sh
 
 ENV PYTHONUNBUFFERED=1 \
     AWDP_NATIVE_HOST=0.0.0.0 \
@@ -16,4 +17,5 @@ EXPOSE 5900
 HEALTHCHECK --interval=10s --timeout=3s --start-period=2s --retries=5 \
   CMD python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:5900/health', timeout=2).read()" || exit 1
 
-CMD ["python", "/app/target_server.py"]
+# 入口脚本对齐 runtime 目录属主后降权到 AWDP_NATIVE_UID/GID 运行服务。
+ENTRYPOINT ["/app/entrypoint.sh"]

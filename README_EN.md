@@ -131,7 +131,7 @@ DVLAA combines a single Flask application with lightweight sidecar containers:
 3. **Judging layer**: `dvlaa/modules/llm*_judge.py`, `dvlaa/challenges/`, and `dvlaa/modules/awdp_runner.py` handle model response checks, state validation, patch checks, and Flag decisions. AWDP defense submissions run a static source-contract check plus vulnerability-blocking and normal-business regressions.
 4. **AWDP target layer**: `integrations/targets/` provides ten product-simulation targets as standalone HTTP services; `integrations/upstream/` orchestrates the official Dify/RAGFlow/Langflow/Flowise/Open WebUI/n8n containers on demand; `integrations/gateway/nginx.conf` funnels all traffic through the single port 5080 with virtual-host and prefix routing.
 5. **Model layer**: `dvlaa/llm_engine.py`, `dvlaa/llm_client.py`, and `dvlaa/modules/modelsel.py` unify local models, Ollama, SiliconFlow, and OpenAI-compatible APIs.
-6. **Runtime data layer**: `dvlaa/flags.json` stores per-track Flags, while project-level `data/` and `uploads/` store runtime configuration, models, learning materials, and user uploads.
+6. **Runtime data layer**: `dvlaa/flags.json` only holds the structure and names of the per-track Flags; every deployment generates its own random batch into `data/flags.json` (mode `0600`) on first start, so the public repository never contains a valid answer. Project-level `data/` and `uploads/` hold runtime configuration, models, server-side sessions, learning materials and uploads (all inside the data volume in Docker deployments).
 
 ---
 
@@ -283,7 +283,7 @@ cd DVLAA
 ./install.sh
 ```
 
-The install script builds the image, starts the AWDP simulation targets and official upstream environments, recreates the `dvlaa-console` container, mounts the `dvlaa-data` volume, and waits for `/health`. The simulation track works out of the box; start real environments either per-challenge via the "start real environment" button or up-front with `integrations/upstream/bootstrap.sh up`.
+The install script creates the `dvlaa-core` (control plane: console, simulation targets, gateway) and `dvlaa-net` (target plane: real vulnerable applications, gateway) networks, builds the image, starts the AWDP simulation targets and official upstream environments, recreates the `dvlaa-console` container, mounts the `dvlaa-data` volume, and waits for `/health`. The console runs as the installing user with a read-only root filesystem and no Linux capabilities, and a compromised target container cannot reach it directly. The simulation track works out of the box. Real environments are not started by the console itself (it does not mount the Docker socket by default): start them up-front with `integrations/upstream/bootstrap.sh up` (plus `integrations/dify/bootstrap.sh up` when needed); each integration generates random credentials on first boot.
 
 Common custom parameters:
 
@@ -294,23 +294,33 @@ DVLAA_PORT=5081 DVLAA_IMAGE=dvlaa-lab:latest ./install.sh
 ### Option 2: Manual Docker Deployment
 
 ```bash
-# Start the AWDP simulation targets first (optional; the console falls back to built-in fixtures)
-cd integrations/targets && docker compose up -d && cd ../..
+# Both networks are declared external by the Compose files and must exist first
+docker network create dvlaa-net 2>/dev/null || true
+docker network create dvlaa-core 2>/dev/null || true
+
+# Start the AWDP simulation targets (optional; the console falls back to built-in fixtures)
+cd integrations/targets && ./bootstrap.sh up && cd ../..
 
 docker build -t dvlaa-lab:latest .
+# Hand the data volume to the current user (an empty volume is re-initialized on every start)
+docker run --rm --user 0 --entrypoint sh -v dvlaa-data:/app/data dvlaa-lab:latest \
+  -c "chown -R $(id -u):$(id -g) /app/data && echo $(id -u):$(id -g) > /app/data/.dvlaa-owner"
 docker run -d --name dvlaa-console \
   --restart unless-stopped \
+  --user "$(id -u):$(id -g)" --cap-drop ALL --security-opt no-new-privileges \
+  --read-only --tmpfs /tmp:rw,nosuid,nodev,size=512m,mode=1777 \
+  -e HOME=/app/data -e DVLAA_TRUST_PROXY=1 \
   -v dvlaa-data:/app/data \
-  -v "$PWD/integrations/targets/runtime:/app/integrations/targets/runtime" \
+  -v "$PWD/integrations/targets/runtime:/app/integrations/targets/runtime:ro" \
   -e DVLAA_AWDP_NATIVE_MODE=native \
   -e DVLAA_AWDP_NATIVE_URL=http://dvlaa-awdp-native:5900 \
-  --network dvlaa-net \
+  --network dvlaa-core \
   dvlaa-lab:latest python -m dvlaa
 
 curl http://127.0.0.1:5080/health
 ```
 
-Note: pair the console with the nginx gateway from `integrations/gateway/nginx.conf` for single-port routing on 5080 (`install.sh` does this automatically). Without the gateway you can `-p 5080:5000` directly and point learners at `DVLAA_AWDP_NATIVE_PUBLIC_URL` for target pages.
+Note: pair the console with the nginx gateway from `integrations/gateway/nginx.conf` for single-port routing on 5080 (`install.sh` does this automatically). Without the gateway you can `-p 5080:5000` directly and point learners at `DVLAA_AWDP_NATIVE_PUBLIC_URL` for target pages; do not set `DVLAA_TRUST_PROXY` in that case.
 
 Enable SiliconFlow:
 
@@ -366,6 +376,16 @@ DVLAA_ADMIN_USERNAME=admin \
 DVLAA_ADMIN_PASSWORD='DVLAA2026+' \
 ./install.sh
 ```
+
+### Deployment security notes
+
+- **Credentials**: the default password is only for a first local run; replace it through the environment variables before exposing the service. After 8 wrong passwords the source IP is refused for 5 minutes (HTTP 429).
+- **Per-deployment Flags**: a random Flag batch is generated into `data/flags.json` on first start and the repository contains no valid answer. Submitting a Flag additionally requires real attack evidence in the same session. Rotate the whole batch with `python3 scripts/regenerate_flags.py` followed by a restart.
+- **Server-side sessions**: state is stored under `data/sessions/` (mode `0600`); the browser cookie only carries a signed session id. Idle sessions expire after 12 hours, permanent logins after 14 days.
+- **Trusted proxy**: behind the 5080 gateway set `DVLAA_TRUST_PROXY=1` so rate limiting uses the client address written by the gateway; never set it when the Flask port is exposed directly.
+- **Gateway**: only known host names and IP-literal hosts are answered; any other Host is dropped (DNS-rebinding defence). See `integrations/gateway/README.md` for the network layout and adding your own domain.
+- **Real environments**: each integration generates random credentials on first boot and keeps them in its own `0600` `.env`. The console does not mount the Docker socket by default; mounting it is equivalent to giving the console root on the host.
+- **Images**: the gateway and key dependencies are pinned by version and digest. The AWDP07 Open WebUI v0.1.116 image is a digest-pinned community rebuild because the official tags were removed upstream; build your own and override `OPEN_WEBUI_IMAGE` if you do not trust that source.
 
 For manual Docker deployment, add:
 

@@ -39,8 +39,9 @@ docker compose version >/dev/null 2>&1 || {
 }
 
 if [ ! -f .env ]; then
-  cp .env.example .env
-  chmod 600 .env
+  # The file carries generated secrets from the first write on, so never let a
+  # umask-derived group/other bit expose an intermediate copy.
+  ( umask 077; cp .env.example .env )
   echo "[Dify] created .env from .env.example"
 fi
 
@@ -50,7 +51,7 @@ fi
 # optional values).
 ensure_example_defaults() {
   tmp=".env.tmp.$$"
-  awk -F= '
+  ( umask 077; awk -F= '
     NR == FNR {
       if ($0 ~ /^[A-Za-z_][A-Za-z0-9_]*=/) {
         key = $0
@@ -76,7 +77,7 @@ ensure_example_defaults() {
         if (!(key in present)) print defaults[key]
       }
     }
-  ' .env.example .env > "$tmp"
+  ' .env.example .env > "$tmp" )
   mv "$tmp" .env
   chmod 600 .env
 }
@@ -92,12 +93,12 @@ set_env() {
   key=$1
   value=$2
   tmp=".env.tmp.$$"
-  awk -F= -v key="$key" -v value="$value" '
+  ( umask 077; awk -F= -v key="$key" -v value="$value" '
     BEGIN { replaced = 0 }
     $1 == key { print key "=" value; replaced = 1; next }
     { print }
     END { if (!replaced) print key "=" value }
-  ' .env > "$tmp"
+  ' .env > "$tmp" )
   mv "$tmp" .env
   chmod 600 .env
 }
@@ -123,6 +124,29 @@ ensure_secret REDIS_PASSWORD
 ensure_secret SANDBOX_API_KEY
 ensure_secret PLUGIN_DAEMON_KEY
 ensure_secret PLUGIN_DIFY_INNER_API_KEY
+
+# The Console administrator must not keep a password that is public in the
+# repository. A deployment that has not been provisioned yet gets a random
+# password that only lives in the 0600 .env file; once runtime/state.json
+# exists the account inside Dify already has the current value, so it is kept
+# to stay in sync (the operator can rotate it in Dify and .env together).
+# The "DVLAA-" prefix guarantees letters and digits for Dify's password rule.
+admin_state_file=$(env_value DVLAA_DIFY_STATE_FILE || true)
+[ -n "$admin_state_file" ] || admin_state_file=runtime/state.json
+admin_password=$(env_value DIFY_ADMIN_PASSWORD || true)
+case "$admin_password" in
+  ""|CHANGE_ME_*)
+    set_env DIFY_ADMIN_PASSWORD "DVLAA-$(random_hex | cut -c1-24)"
+    echo "[Dify] generated a random Console administrator password (DIFY_ADMIN_PASSWORD in .env)"
+    ;;
+  DVLAA2026+)
+    if [ ! -f "$admin_state_file" ]; then
+      set_env DIFY_ADMIN_PASSWORD "DVLAA-$(random_hex | cut -c1-24)"
+      echo "[Dify] replaced the public example administrator password with a random one (DIFY_ADMIN_PASSWORD in .env)"
+      echo "[Dify] if you already initialized Dify by hand with the old password, restore it in .env"
+    fi
+    ;;
+esac
 
 # Keep PostgreSQL and Celery credentials in sync with the generated values.
 db_password=$(env_value DB_PASSWORD || true)
@@ -158,6 +182,7 @@ fi
 sandbox_key=$(env_value SANDBOX_API_KEY)
 tmp_config="${sandbox_config}.tmp.$$"
 sed "s/^  key: .*/  key: ${sandbox_key}/" "$sandbox_config" > "$tmp_config"
+chmod 600 "$tmp_config"
 mv "$tmp_config" "$sandbox_config"
 
 compose() {

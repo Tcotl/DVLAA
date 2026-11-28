@@ -131,7 +131,7 @@ DVLAA 采用单体 Flask 应用加轻量 sidecar 容器组织运行时能力：
 3. **判定层**：`dvlaa/modules/llm*_judge.py`、`dvlaa/challenges/` 与 `dvlaa/modules/awdp_runner.py` 共同完成模型响应审查、状态校验、补丁检查和 Flag 判定；AWDP 防守提交执行静态源码契约检查与 Web/API 漏洞阻断 + 业务双回归。
 4. **AWDP 目标层**：`integrations/targets/` 提供 10 个产品仿真模拟目标（独立 HTTP 服务）；`integrations/upstream/` 按需编排官方 Dify/RAGFlow/Langflow/Flowise/Open WebUI/n8n 容器；`integrations/gateway/nginx.conf` 把全部流量收敛到 5080 单端口，按虚拟主机与前缀路由。
 5. **模型层**：`dvlaa/llm_engine.py`、`dvlaa/llm_client.py`、`dvlaa/modules/modelsel.py` 统一本地模型、Ollama、硅基流动和兼容 OpenAI API 的调用。
-6. **运行数据层**：`dvlaa/flags.json` 保存各赛道 Flag；项目根目录的 `data/`、`uploads/` 保存运行期配置、模型、学习资料和上传文件。
+6. **运行数据层**：`dvlaa/flags.json` 只保存各赛道 Flag 的结构与名称模板；每个部署首次启动时在 `data/flags.json` 生成一批随机 Flag（权限 0600），公开仓库里的内容不再是任何部署的有效答案。项目根目录的 `data/`、`uploads/` 保存运行期配置、模型、服务端会话、学习资料和上传文件（Docker 部署中全部位于数据卷）。
 
 ---
 
@@ -283,7 +283,7 @@ cd DVLAA
 ./install.sh
 ```
 
-安装脚本会自动创建 `dvlaa-net` 共享网络、构建镜像、启动 AWDP 模拟目标服务与 nginx 5080 网关、重建 `dvlaa-console` 容器（可选启动官方上游环境）、挂载 `dvlaa-data` 数据卷，并等待 `/health` 健康检查通过。模拟轨开箱可用；需要真实复现环境时在题目页点击「启动真实复现环境」，或在宿主机执行 `integrations/upstream/bootstrap.sh up` 预先拉起 Dify、RAGFlow、Langflow、Flowise、Open WebUI、n8n 等官方容器。
+安装脚本会自动创建 `dvlaa-core`（控制面：控制台、模拟目标、网关）与 `dvlaa-net`（目标面：真实漏洞应用、网关）两张网络、构建镜像、启动 AWDP 模拟目标服务与 nginx 5080 网关、重建 `dvlaa-console` 容器（可选启动官方上游环境）、挂载 `dvlaa-data` 数据卷，并等待 `/health` 健康检查通过。控制台以安装用户的身份运行，根文件系统只读且不保留 Linux 能力；被攻陷的漏洞目标容器无法直连控制台。模拟轨开箱可用；真实复现环境不会由控制台自行拉起（控制台默认不挂载 docker.sock），请在宿主机执行 `integrations/upstream/bootstrap.sh up`（必要时加上 `integrations/dify/bootstrap.sh up`）预先启动 Dify、RAGFlow、Langflow、Flowise、Open WebUI、n8n 等官方容器，各集成首次启动时自动生成随机口令与密钥。
 
 常用自定义参数：
 
@@ -294,20 +294,27 @@ DVLAA_PORT=5081 DVLAA_IMAGE=dvlaa-lab:latest ./install.sh
 ### 方式二：手动 Docker 部署
 
 ```bash
-# 创建共享网络（compose 声明为 external，必须先存在）
+# 两张网络均被 compose 声明为 external，必须先存在
 docker network create dvlaa-net 2>/dev/null || true
+docker network create dvlaa-core 2>/dev/null || true
 
-# 启动 AWDP 模拟目标（也可跳过，控制台会用内置 fixture 渲染）
-cd integrations/targets && docker compose up -d && cd ../..
+# 启动 AWDP 模拟目标（以当前用户身份运行；也可跳过，控制台会用内置 fixture 渲染）
+cd integrations/targets && ./bootstrap.sh up && cd ../..
 
 docker build -t dvlaa-lab:latest .
+# 数据卷交给当前用户（镜像内 /app/data 属主为固定用户，空卷每次启动都会被重新初始化）
+docker run --rm --user 0 --entrypoint sh -v dvlaa-data:/app/data dvlaa-lab:latest \
+  -c "chown -R $(id -u):$(id -g) /app/data && echo $(id -u):$(id -g) > /app/data/.dvlaa-owner"
 docker run -d --name dvlaa-console \
   --restart unless-stopped \
+  --user "$(id -u):$(id -g)" --cap-drop ALL --security-opt no-new-privileges \
+  --read-only --tmpfs /tmp:rw,nosuid,nodev,size=512m,mode=1777 \
+  -e HOME=/app/data -e DVLAA_TRUST_PROXY=1 \
   -v dvlaa-data:/app/data \
-  -v "$PWD/integrations/targets/runtime:/app/integrations/targets/runtime" \
+  -v "$PWD/integrations/targets/runtime:/app/integrations/targets/runtime:ro" \
   -e DVLAA_AWDP_NATIVE_MODE=native \
   -e DVLAA_AWDP_NATIVE_URL=http://dvlaa-awdp-native:5900 \
-  --network dvlaa-net \
+  --network dvlaa-core \
   dvlaa-lab:latest
 
 # 启动 5080 单端口网关（推荐）
@@ -316,7 +323,7 @@ cd integrations/gateway && docker compose up -d && cd ../..
 curl http://127.0.0.1:5080/health
 ```
 
-说明：推荐配合 `integrations/gateway/nginx.conf` 启动 nginx 容器做 5080 单端口路由（install.sh 已自动处理）。若不用网关而直接 `-p 5080:5000` 映射端口，AWDP 目标页将通过 `DVLAA_AWDP_NATIVE_PUBLIC_URL` 指定的地址访问。
+说明：推荐配合 `integrations/gateway/nginx.conf` 启动 nginx 容器做 5080 单端口路由（install.sh 已自动处理）。若不用网关而直接 `-p 5080:5000` 映射端口，AWDP 目标页将通过 `DVLAA_AWDP_NATIVE_PUBLIC_URL` 指定的地址访问，此时不要设置 `DVLAA_TRUST_PROXY`。
 
 启用硅基流动：
 
@@ -379,6 +386,16 @@ DVLAA_ADMIN_PASSWORD='DVLAA2026+' \
 -e DVLAA_ADMIN_USERNAME=admin \
 -e DVLAA_ADMIN_PASSWORD='DVLAA2026+'
 ```
+
+### 部署安全说明
+
+- **登录凭证**：默认口令只用于本地首次体验，对外提供服务前务必通过环境变量换成本人自己的口令。连续 8 次口令错误后，同一来源 IP 在 5 分钟内会被拒绝登录（HTTP 429）。
+- **Flag 按部署生成**：每个部署首次启动时生成一批随机 Flag 并保存在 `data/flags.json`，仓库内容不包含有效答案；Flag 提交同时要求本会话内已有真实攻击证据（题目判定通过），仅知道 Flag 字符串无法通关。需要整体轮换时执行 `python3 scripts/regenerate_flags.py` 后重启服务，旧 Flag 随即失效。
+- **服务端会话**：登录与做题状态保存在服务端 `data/sessions/`（文件权限 0600），浏览器 Cookie 只携带签名过的会话编号；会话 12 小时未活动自动过期，登录会话最长 14 天。该目录与 `data/flags.json` 一样属于部署私有数据，不要对外共享。
+- **可信代理**：经 5080 网关访问时，网关会以真实客户端地址覆盖 `X-Real-IP`，控制台设置 `DVLAA_TRUST_PROXY=1` 后按该地址限速；直接暴露 Flask 端口的部署不要设置该变量。
+- **网关**：只响应已知主机名与 IP 访问，未知域名直接断开连接（防 DNS 重绑定）；网络划分与自有域名接入方式见 `integrations/gateway/README.md`。
+- **真实复现环境**：各集成首次启动时为 Dify 管理员、数据库、对象存储、JWT 密钥等生成随机口令，保存在各自 0600 的 `.env` 中，需要时到对应目录查看（例如 Dify 管理员口令在 `integrations/dify/.env` 的 `DIFY_ADMIN_PASSWORD`）。控制台默认不挂载 docker.sock；自行挂载前请了解这等同于把宿主机 root 权限交给控制台。
+- **镜像**：网关与关键依赖镜像固定到版本与摘要；AWDP07 真实轨使用的 Open WebUI v0.1.116 官方标签已被上游清理，默认镜像来自社区重建（已固定摘要），不信任该来源时请按 `integrations/upstream/.env.example` 的说明自行构建后覆盖 `OPEN_WEBUI_IMAGE`。
 
 ---
 

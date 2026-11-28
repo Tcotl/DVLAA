@@ -14,7 +14,6 @@ PROJECT_ROOT = PACKAGE_ROOT.parent
 WEB_ROOT = PACKAGE_ROOT / "web"
 TEMPLATE_DIR = WEB_ROOT / "templates"
 STATIC_DIR = WEB_ROOT / "static"
-FLAGS_FILE = PACKAGE_ROOT / "flags.json"
 
 
 def _path_from_env(name: str, default: Path) -> Path:

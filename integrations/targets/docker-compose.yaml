@@ -6,19 +6,36 @@ services:
     image: dvlaa-awdp-native:local
     container_name: ${AWDP_NATIVE_CONTAINER:-dvlaa-awdp-native}
     restart: unless-stopped
+    # 该服务本身是供选手攻击的目标：进程以 AWDP_NATIVE_UID/GID 运行（bootstrap.sh 默认取
+    # 当前用户），根文件系统只读，不保留任何能力。入口脚本以 root 启动只为把 runtime 目录
+    # 属主对齐到该用户后降权，因此只为这一步保留下面四个能力。
+    read_only: true
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN
+      - DAC_OVERRIDE
+      - SETGID
+      - SETUID
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:mode=1777
     environment:
       AWDP_NATIVE_HOST: 0.0.0.0
       AWDP_NATIVE_PORT: 5900
       AWDP_NATIVE_CHALLENGE: ${AWDP_NATIVE_CHALLENGE:-0}
       AWDP_NATIVE_RUNTIME_DIR: /app/runtime
       AWDP_NATIVE_QUIET: ${AWDP_NATIVE_QUIET:-1}
+      AWDP_NATIVE_UID: ${AWDP_NATIVE_UID:-0}
+      AWDP_NATIVE_GID: ${AWDP_NATIVE_GID:-0}
     networks:
       - default
-      - dvlaa-net
+      # 只接入控制面网络：由 5080 网关与控制台访问，不与真实漏洞应用容器同网段。
+      - dvlaa-core
     volumes:
       - ./runtime:/app/runtime
 
 networks:
-  dvlaa-net:
+  dvlaa-core:
     external: true
-

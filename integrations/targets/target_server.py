@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 import copy
+import hmac
 import html
 import json
 import os
@@ -179,7 +180,8 @@ class NativeTargetStore:
 
     def save(self, challenge_id: int, state: Mapping[str, Any]) -> None:
         path = self.path(challenge_id)
-        tmp = path.with_suffix(".tmp")
+        # 临时文件名带进程与随机后缀：并发请求不会互相覆盖同一个 .tmp。
+        tmp = path.with_name(f".{challenge_id}.{os.getpid()}.{secrets.token_hex(4)}.tmp")
         value = dict(state)
         value["updated_at"] = int(time.time())
         tmp.write_text(json.dumps(value, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
@@ -454,6 +456,14 @@ form.addEventListener('submit',async e=>{e.preventDefault();const body={};fields
 </script></body></html>"""
 
 
+def _internal_authorized(handler: BaseHTTPRequestHandler, state: Mapping[str, Any]) -> bool:
+    """校验控制台持有的内部令牌（常数时间比较，防时序侧信道）。"""
+    return hmac.compare_digest(
+        str(handler.headers.get("X-DVLAA-Internal") or ""),
+        str(state.get("internal_token") or ""),
+    )
+
+
 class NativeHandler(BaseHTTPRequestHandler):
     server_version = "DVLAA-NativeTarget/1.0"
 
@@ -490,9 +500,15 @@ class NativeHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
+    def _safe_error(self, code: str) -> None:
+        try:
+            self._json(400, {"error": code, "message": "请求无法被目标服务处理。"})
+        except OSError:
+            pass
+
     def _read_body(self) -> dict[str, Any]:
         try:
-            length = min(int(self.headers.get("Content-Length", "0")), 1024 * 1024)
+            length = min(int(self.headers.get("Content-Length", "0")), 256 * 1024)
         except ValueError:
             length = 0
         raw = self.rfile.read(length) if length else b"{}"
@@ -514,6 +530,15 @@ class NativeHandler(BaseHTTPRequestHandler):
         if challenge_id not in ALL_IDS:
             self._json(404, {"error": "unknown_challenge"})
             return
+        # 读-改-写整体放在按题粒度的可重入锁内，避免并发请求丢失更新。
+        with self.target_store.lock(challenge_id):
+            try:
+                self._get_in_lock(challenge_id, route, parsed, query)
+            except Exception:  # noqa: BLE001 - 单个畸形请求不能拖垮服务
+                self._safe_error("invalid_request")
+        return
+
+    def _get_in_lock(self, challenge_id: int, route: str, parsed, query) -> None:
         state = self.target_store.load(challenge_id)
         if route in {"", "index"}:
             prefix = "awdp-target" if urlparse(self.path).path.startswith("/awdp-target/") else "challenge"
@@ -545,7 +570,7 @@ class NativeHandler(BaseHTTPRequestHandler):
                 self.target_store.save(challenge_id, state)
             self._json(int(result.get("status", 500)), result)
             return
-        if route == "api/internal/status" and self.headers.get("X-DVLAA-Internal") == str(state.get("internal_token")):
+        if route == "api/internal/status" and _internal_authorized(self, state):
             self._json(200, {"challenge_id": challenge_id, "flag": _flag(state), "patched": bool(state.get("patched")), "attack_solved": bool(state.get("attack_solved"))})
             return
         self._json(404, {"error": "route_not_found", "path": parsed.path, "query": query})
@@ -555,6 +580,14 @@ class NativeHandler(BaseHTTPRequestHandler):
         if challenge_id not in ALL_IDS:
             self._json(404, {"error": "unknown_challenge"})
             return
+        with self.target_store.lock(challenge_id):
+            try:
+                self._post_in_lock(challenge_id, route)
+            except Exception:  # noqa: BLE001 - 单个畸形请求不能拖垮服务
+                self._safe_error("invalid_request")
+        return
+
+    def _post_in_lock(self, challenge_id: int, route: str) -> None:
         state = self.target_store.load(challenge_id)
         body = self._read_body()
         if route == "api/action" or route.startswith("api/action/"):
@@ -577,11 +610,16 @@ class NativeHandler(BaseHTTPRequestHandler):
             self._json(int(result.get("status", 500)), result)
             return
         if route == "api/reset":
+            # 重置会轮换 Flag 并清空补丁状态，属于管理动作：只接受控制台
+            # 持有内部令牌的调用，未登录的网关直达请求与跨站表单都无法伪造。
+            if not _internal_authorized(self, state):
+                self._json(403, {"error": "internal_auth_required"})
+                return
             state = self.target_store.reset(challenge_id)
             self._json(200, {"success": True, "target": _public_state(challenge_id, state)})
             return
         if route == "api/internal/deploy":
-            if self.headers.get("X-DVLAA-Internal") != str(state.get("internal_token")):
+            if not _internal_authorized(self, state):
                 self._json(403, {"error": "internal_auth_required"})
                 return
             state["patched"] = bool(body.get("patched"))

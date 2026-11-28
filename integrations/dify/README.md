@@ -49,8 +49,11 @@ cd integrations/dify
 ./healthcheck.sh             # 单独检查原生 API
 ```
 
-示例配置的本地管理员为 `admin@dvlaa.local` / `DVLAA2026+`，只用于本机训练，
-对外提供服务前应在 `.env` 中替换密码。Dify 的 API Key、应用 Token 和工作区
+示例配置的本地管理员为 `admin@dvlaa.local`。`bootstrap.sh` 首次启动时会把 `.env.example`
+里的 `CHANGE_ME_` 占位符（以及从未完成初始化的部署上的旧公开示例口令）替换为随机口令，
+只保存在权限 0600 的 `.env` 中：需要登录 Console 时查看 `.env` 的 `DIFY_ADMIN_PASSWORD`；
+想自己指定口令，直接在 `.env` 里写入即可。已经完成初始化的部署（存在 `runtime/state.json`）
+保持原值不变，避免与 Dify 库内已有管理员口令不一致。Dify 的 API Key、应用 Token 和工作区
 数据由 Dify 自己保存，不写入 DVLAA 代码。若关闭 `DIFY_AUTO_PROVISION`，首次
 访问 <http://127.0.0.1:5800>，按 Dify 的初始化页面创建管理员即可。
 

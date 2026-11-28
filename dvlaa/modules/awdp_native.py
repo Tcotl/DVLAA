@@ -258,7 +258,13 @@ def action(challenge_id: int, operation: str, payload: Mapping[str, Any] | None 
 def reset(challenge_id: int) -> bool:
     if not reachable(challenge_id):
         return False
-    status, _ = _request(f"{_base_url(challenge_id)}/challenge/{int(challenge_id)}/api/reset", method="POST", body={}, timeout=5.0)
+    # 重置是管理动作：目标服务只接受持有内部令牌的调用（令牌来自共享的运行时状态文件）。
+    token = str(_load_private(int(challenge_id)).get("internal_token") or "")
+    headers = {"X-DVLAA-Internal": token} if token else {}
+    status, _ = _request(
+        f"{_base_url(challenge_id)}/challenge/{int(challenge_id)}/api/reset",
+        method="POST", body={}, headers=headers, timeout=5.0,
+    )
     reset_probe_cache()
     return 200 <= status < 300
 

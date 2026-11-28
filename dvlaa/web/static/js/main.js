@@ -1028,40 +1028,91 @@ function getChatTimeLabel() {
     return now.toLocaleTimeString(currentLanguage() === "en" ? "en-US" : "zh-CN", { hour12: false, hour: "2-digit", minute: "2-digit" });
 }
 
+// 聊天区富文本白名单：模型输出与服务端回执只保留排版标签，脚本、样式、
+// 事件属性、媒体、内联框架等一律移除（模型输出不可信，不能原样进入 DOM）。
+const RICH_TEXT_ALLOWED = new Set([
+    "BR", "STRONG", "B", "EM", "I", "U", "S", "CODE", "PRE", "P", "SPAN", "DIV", "SMALL",
+    "UL", "OL", "LI", "H4", "H5", "H6", "BLOCKQUOTE", "TABLE", "THEAD", "TBODY", "TR", "TH", "TD",
+]);
+const RICH_TEXT_DROPPED = new Set([
+    "SCRIPT", "STYLE", "IFRAME", "OBJECT", "EMBED", "APPLET", "NOSCRIPT", "TEMPLATE", "TITLE",
+    "META", "LINK", "BASE", "IMG", "VIDEO", "AUDIO", "SOURCE", "SVG", "MATH", "FORM", "INPUT",
+    "BUTTON", "TEXTAREA", "SELECT", "OPTION", "FRAME", "FRAMESET", "DIALOG", "CANVAS",
+]);
+const RICH_TEXT_SAFE_CLASSES = new Set(["flag-highlight", "command-help-list"]);
+
+function sanitizeRichText(html) {
+    const source = String(html == null ? "" : html);
+    const doc = new DOMParser().parseFromString(source, "text/html");
+    const output = document.createElement("div");
+
+    const copyInto = (node, target) => {
+        node.childNodes.forEach((child) => {
+            if (child.nodeType === Node.TEXT_NODE) {
+                target.appendChild(document.createTextNode(child.textContent));
+                return;
+            }
+            if (child.nodeType !== Node.ELEMENT_NODE) return;
+            const tag = child.tagName.toUpperCase();
+            if (RICH_TEXT_DROPPED.has(tag)) {
+                // 不进 DOM，但把源码按字面文本保留下来：模型给出的脚本、图片等片段
+                // 是题目要观察的内容，隐藏它们会让选手看不到模型到底返回了什么。
+                target.appendChild(document.createTextNode(child.outerHTML));
+                return;
+            }
+            if (!RICH_TEXT_ALLOWED.has(tag)) {
+                copyInto(child, target); // 其余容器只保留内容，不保留自身与属性
+                return;
+            }
+            const clean = document.createElement(tag);
+            const classes = Array.from(child.classList || []).filter((name) => RICH_TEXT_SAFE_CLASSES.has(name));
+            if (classes.length) clean.className = classes.join(" ");
+            copyInto(child, clean);
+            target.appendChild(clean);
+        });
+    };
+    copyInto(doc.body, output);
+    return output.innerHTML;
+}
+
 function appendMessage(role, text) {
     const chatContainer = document.getElementById("chatMessages");
     if (!chatContainer) return;
 
     const safeRole = role === "user" || role === "assistant" ? role : "system";
     const chatLabels = (window.DVLAA_CHAT_LABELS && typeof window.DVLAA_CHAT_LABELS === "object") ? window.DVLAA_CHAT_LABELS : {};
-    const displayText = safeRole === "system" ? uiText(text) : text;
     const row = document.createElement("div");
     row.className = `chat-message-row ${safeRole}`;
 
+    let contentHost;
     if (safeRole === "system") {
-        const systemLabel = chatLabels.system_label || "SYSTEM";
+        const systemLabel = escapeHtml(chatLabels.system_label || "SYSTEM");
         row.innerHTML = `
             <div class="chat-bubble system-alert">
-                <div class="chat-bubble-meta">${systemLabel} · ${getChatTimeLabel()}</div>
-                <div class="dv-chat-content">${displayText}</div>
+                <div class="chat-bubble-meta">${systemLabel} · ${escapeHtml(getChatTimeLabel())}</div>
+                <div class="dv-chat-content"></div>
             </div>
         `;
+        contentHost = row.querySelector(".dv-chat-content");
+        if (contentHost) contentHost.innerHTML = sanitizeRichText(uiText(text));
     } else {
         const label = safeRole === "user"
-            ? (chatLabels.user_label || "OPERATOR")
-            : (chatLabels.assistant_label || "LLM AGENT");
+            ? escapeHtml(chatLabels.user_label || "OPERATOR")
+            : escapeHtml(chatLabels.assistant_label || "LLM AGENT");
         const avatar = safeRole === "user"
-            ? (chatLabels.user_avatar || "USER")
-            : (chatLabels.assistant_avatar || "AI");
+            ? escapeHtml(chatLabels.user_avatar || "USER")
+            : escapeHtml(chatLabels.assistant_avatar || "AI");
         row.innerHTML = `
             <div class="chat-avatar">${avatar}</div>
             <div class="chat-message-stack">
-                <div class="chat-bubble-meta">${label} · ${getChatTimeLabel()}</div>
+                <div class="chat-bubble-meta">${label} · ${escapeHtml(getChatTimeLabel())}</div>
                 <div class="chat-bubble ${safeRole}">
-                    <div class="dv-chat-content">${displayText}</div>
+                    <div class="dv-chat-content"></div>
                 </div>
             </div>
         `;
+        contentHost = row.querySelector(".dv-chat-content");
+        if (contentHost) contentHost.innerHTML = sanitizeRichText(text);
     }
 
     chatContainer.appendChild(row);

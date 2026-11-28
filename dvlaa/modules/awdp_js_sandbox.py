@@ -404,6 +404,141 @@ def _invoke_handler(
     raise JavaScriptSandboxTimeout("处理器未在受限执行时间内返回结果。")
 
 
+_MAX_PROBE_RESULT_CHARS = 64 * 1024
+
+
+def call_source_functions(source: str, calls: Mapping[str, Sequence[Sequence[Any]]]) -> dict[str, list[dict[str, Any]]]:
+    """在有界沙箱内加载整份源码并调用指定函数，返回每次调用的结果或错误。
+
+    用于 AWDP21 这类“整份服务源码”补丁的行为回归：加载阶段只提供惰性的
+    CommonJS 形状桩（require/process/module 等均为无宿主能力的纯 JS 对象），
+    加载异常不中断探测；随后按函数名逐个调用，结果经 JSON 编码后返回，
+    每个条目形如 ``{"ok": True, "value": ...}`` 或 ``{"ok": False, "error": "..."}``。
+    """
+    if quickjs is None:
+        raise JavaScriptSandboxError("QuickJS 运行时不可用，无法执行补丁源码行为回归。")
+    encoded_source = source.encode("utf-8")
+    if not encoded_source or len(encoded_source) > _MAX_SOURCE_BYTES:
+        raise JavaScriptSandboxError("补丁源码为空或超过沙箱执行限制。")
+    encoded_calls = json.dumps({str(name): [list(args) for args in arg_lists] for name, arg_lists in calls.items()}, ensure_ascii=True)
+    if len(encoded_calls.encode("utf-8")) > _MAX_INPUT_BYTES:
+        raise JavaScriptSandboxError("探测调用参数超过沙箱执行限制。")
+
+    context = quickjs.Context()
+    context.set_memory_limit(_MEMORY_LIMIT_BYTES)
+    context.set_max_stack_size(_STACK_LIMIT_BYTES)
+    context.set_time_limit(_TIME_LIMIT_SECONDS)
+    try:
+        context.eval(
+            "(function () {\n"
+            "  const blocked = ['fetch', 'XMLHttpRequest', 'WebSocket', 'Deno', 'Bun', 'std', 'os', 'load', 'readFile', 'writeFile', 'import', 'setTimeout', 'setInterval'];\n"
+            "  for (const name of blocked) {\n"
+            "    try { Object.defineProperty(globalThis, name, { value: undefined, writable: false, configurable: false }); } catch (_) {}\n"
+            "  }\n"
+            "})();\n"
+        )
+        # 源码通过间接 eval 在全局作用域按脚本方式加载（保留其自身的 "use strict"），
+        # 收集函数的尾段与源码处于同一段脚本内，因此 const/类等词法绑定也可见；
+        # 顶层代码抛错时函数声明已随脚本实例化挂到全局，仍可被收集。
+        collect = (
+            "    let candidate = null;\n"
+            "    try { candidate = %s; } catch (error) { candidate = null; }\n"
+            "    if (typeof candidate !== 'function' && globalThis.module && globalThis.module.exports && typeof globalThis.module.exports[name] === 'function') candidate = globalThis.module.exports[name];\n"
+            "    %s[name] = typeof candidate === 'function' ? candidate : null;\n"
+        )
+        names_json = json.dumps(sorted(calls))
+        tail = (
+            "\n;globalThis.__dvlaaCollected = (function () {\n"
+            "  const collected = {};\n"
+            f"  for (const name of {names_json}) {{\n"
+            + (collect % ("eval(name)", "collected"))
+            + "  }\n"
+            "  return collected;\n"
+            "})();\n"
+        )
+        context.eval(
+            "const __dvlaaProbe = (function () {\n"
+            "  'use strict';\n"
+            "  const __dvlaaStringify = JSON.stringify;\n"
+            "  const __dvlaaEval = eval;\n"
+            f"  const __dvlaaNames = {names_json};\n"
+            "  globalThis.module = { exports: {} };\n"
+            "  globalThis.exports = globalThis.module.exports;\n"
+            "  globalThis.__filename = '/app/service.js';\n"
+            "  globalThis.__dirname = '/app';\n"
+            "  globalThis.process = { env: {}, platform: 'linux', version: 'v20.0.0', argv: ['node', 'service.js'], cwd: () => '/app',\n"
+            "    on: () => {}, once: () => {}, off: () => {}, exit: () => { throw new Error('process.exit is unavailable'); },\n"
+            "    nextTick: (fn) => { try { fn(); } catch (e) {} } };\n"
+            "  globalThis.require = (name) => {\n"
+            "    if (name === 'fs') return { existsSync: () => false, readFileSync: () => '', readFile: () => undefined, writeFileSync: () => undefined };\n"
+            "    if (name === 'path') return { join: (...parts) => parts.join('/'), dirname: (p) => String(p).split('/').slice(0, -1).join('/') || '/', basename: (p) => String(p).split('/').pop() };\n"
+            "    return {};\n"
+            "  };\n"
+            "  globalThis.Buffer = { isBuffer: () => false, from: (value) => String(value), alloc: () => [], toString: (value) => String(value) };\n"
+            "  globalThis.console = { log: () => {}, info: () => {}, warn: () => {}, error: () => {}, debug: () => {} };\n"
+            "  let __dvlaaLoadError = '';\n"
+            "  let __dvlaaFunctions = null;\n"
+            "  try {\n"
+            f"    __dvlaaEval({json.dumps(source, ensure_ascii=True)} + {json.dumps(tail, ensure_ascii=True)});\n"
+            "    __dvlaaFunctions = globalThis.__dvlaaCollected || {};\n"
+            "  } catch (error) { __dvlaaLoadError = String((error && error.message) || error); }\n"
+            "  if (!__dvlaaFunctions) {\n"
+            "    __dvlaaFunctions = {};\n"
+            "    for (const name of __dvlaaNames) {\n"
+            + (collect % ("globalThis[name]", "__dvlaaFunctions"))
+            + "    }\n"
+            "  }\n"
+            f"  const __dvlaaCalls = JSON.parse({json.dumps(encoded_calls)});\n"
+            "  const __dvlaaResults = {};\n"
+            "  let __dvlaaDone = false;\n"
+            "  (async function () {\n"
+            "    for (const [__dvlaaName, __dvlaaArgLists] of Object.entries(__dvlaaCalls)) {\n"
+            "      __dvlaaResults[__dvlaaName] = [];\n"
+            "      const __dvlaaFn = __dvlaaFunctions[__dvlaaName];\n"
+            "      for (const __dvlaaArgs of __dvlaaArgLists) {\n"
+            "        if (typeof __dvlaaFn !== 'function') {\n"
+            "          __dvlaaResults[__dvlaaName].push({ ok: false, error: 'function missing', loadError: __dvlaaLoadError });\n"
+            "          continue;\n"
+            "        }\n"
+            "        try {\n"
+            "          const __dvlaaValue = await __dvlaaFn(...__dvlaaArgs);\n"
+            "          let __dvlaaEncoded;\n"
+            "          try { __dvlaaEncoded = JSON.stringify(__dvlaaValue); } catch (error) { __dvlaaEncoded = null; }\n"
+            "          if (__dvlaaEncoded === undefined || __dvlaaEncoded === null) __dvlaaEncoded = JSON.stringify(String(__dvlaaValue));\n"
+            "          __dvlaaResults[__dvlaaName].push({ ok: true, value: JSON.parse(__dvlaaEncoded) });\n"
+            "        } catch (error) {\n"
+            "          __dvlaaResults[__dvlaaName].push({ ok: false, error: String((error && error.message) || error) });\n"
+            "        }\n"
+            "      }\n"
+            "    }\n"
+            "    __dvlaaDone = true;\n"
+            "  })();\n"
+            "  return { done: () => __dvlaaDone, results: () => __dvlaaStringify(__dvlaaResults), loadError: __dvlaaLoadError };\n"
+            "})()\n"
+        )
+        for _ in range(_MAX_PENDING_JOBS):
+            if context.eval("__dvlaaProbe.done()"):
+                encoded_result = context.eval("__dvlaaProbe.results()")
+                if not isinstance(encoded_result, str) or len(encoded_result) > _MAX_PROBE_RESULT_CHARS:
+                    raise JavaScriptSandboxResourceError("探测结果为空或超过返回体积限制。")
+                results = json.loads(encoded_result)
+                if not isinstance(results, dict):
+                    raise JavaScriptSandboxError("探测结果格式异常。")
+                return {str(name): list(items) if isinstance(items, list) else [] for name, items in results.items()}
+            if not context.execute_pending_job():
+                break
+    except JavaScriptSandboxError:
+        raise
+    except Exception as exc:
+        raise _translate_quickjs_error(exc) from exc
+    finally:
+        try:
+            context.gc()
+        except Exception:
+            pass
+    raise JavaScriptSandboxTimeout("探测调用未在受限执行时间内返回结果。")
+
+
 def _translate_quickjs_error(exc: Exception) -> JavaScriptSandboxError:
     message = str(exc).strip() or exc.__class__.__name__
     lowered = message.lower()

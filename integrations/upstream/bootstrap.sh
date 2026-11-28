@@ -21,7 +21,29 @@ command -v docker >/dev/null 2>&1 || { echo "Docker is required." >&2; exit 1; }
 docker info >/dev/null 2>&1 || { echo "Docker daemon is not running." >&2; exit 1; }
 docker compose version >/dev/null 2>&1 || { echo "Docker Compose v2 is required." >&2; exit 1; }
 
-[ -f "$ENV_FILE" ] || { cp "$ROOT/.env.example" "$ENV_FILE"; chmod 600 "$ENV_FILE"; }
+random_secret() {
+  if command -v openssl >/dev/null 2>&1; then openssl rand -hex 16
+  else od -An -N16 -tx1 /dev/urandom | tr -d ' \n'; fi
+}
+
+# The example file is public, so a freshly created .env never keeps its
+# credentials: every password and key is replaced with a random value before
+# the stack starts. An existing .env belongs to the operator and is left alone
+# (rotating it would desynchronize initialized data volumes).
+create_env() {
+  [ -f "$ENV_FILE" ] && return 0
+  ( umask 077; cp "$ROOT/.env.example" "$ENV_FILE" )
+  for key in RAGFLOW_MYSQL_PASSWORD RAGFLOW_REDIS_PASSWORD RAGFLOW_MINIO_PASSWORD \
+             RAGFLOW_ELASTIC_PASSWORD LANGFLOW_PASSWORD LANGFLOW_DB_PASSWORD \
+             FLOWISE_SECRET_KEY OPEN_WEBUI_SECRET_KEY N8N_ENCRYPTION_KEY; do
+    sed -i.bak "s|^${key}=.*|${key}=$(random_secret)|" "$ENV_FILE"
+  done
+  rm -f "$ENV_FILE.bak"
+  chmod 600 "$ENV_FILE"
+  echo "[AWDP] created $ENV_FILE with random credentials"
+}
+
+create_env
 mkdir -p "$RUNTIME_DIR"
 chmod 700 "$RUNTIME_DIR"
 

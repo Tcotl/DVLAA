@@ -37,6 +37,18 @@ The default bind is `127.0.0.1:5900`; set `AWDP_NATIVE_PORT` to change the host
 port.  Runtime JSON files are local-only (`runtime/*.json`, mode `0600`) and
 are excluded from Git.  The service has no outbound network client.
 
+The container only joins the `dvlaa-core` control network (plus its own
+Compose default network): the 5080 gateway and the console reach it, the
+real vulnerable applications under `../upstream` and `../dify` do not.  The
+service is itself a target learners attack, so it runs as the installing
+user's uid/gid (`AWDP_NATIVE_UID` / `AWDP_NATIVE_GID`, set by `bootstrap.sh`)
+with a read-only root filesystem and no Linux capabilities; `entrypoint.sh`
+only aligns the ownership of `runtime/` with that user before dropping
+privileges.  The console mounts `runtime/` read-only under the same identity.
+`POST /api/reset` and the internal state endpoints require the per-challenge
+`X-DVLAA-Internal` token stored in `runtime/<id>.json`; `bootstrap.sh reset`
+reads it from there, so resetting never needs the container to be widened.
+
 ## DVLAA integration
 
 `./install.sh` starts this Compose project by default, mounts only
