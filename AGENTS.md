@@ -139,6 +139,7 @@ install.sh                 # 一键部署脚本
   - `test_web_lab_contract.py`：Web lab 动作覆盖 1-30、AWDP12/16 基线动作、Agent 进度总数。
   - `test_audit_hardening.py`：平台自身安全边界回归——代理越界、服务端会话、Flag 模板与按部署生成、证据门禁、登录限速、LLM06 沙箱、补丁纯注释拒绝与 AWDP21 行为回归（需 QuickJS，缺失时跳过）、目标服务输入边界与内部令牌、经网关探测判定、部署脚本拓扑与镜像固定。
 - 全链路官方 payload 回归使用 `scripts/verify_official_payloads.py`（需先启动服务并配置可用 LLM，脚本自动登录）。
+- 离线回归使用的契约 mock（`scripts/mock_llm_endpoint.py`）只对官方 payload 回显输出契约；普通对话返回中性业务回复，渲染阶段只返回 Flag 与业务结果，不会把系统提示词原样带到页面上。人工体验真实模型回复请在模型管理接入真实 LLM。
 - 新增或修改题目后必须运行完整测试套件；当前基线全部通过。
 - 本机 Homebrew Python 未安装 `quickjs`（无预编译 wheel）；需要跑行为回归时可临时建一个 venv 编译安装 `quickjs==1.19.4`，再以 `PYTHONPATH=<venv>/lib/python3.13/site-packages` 运行测试。
 
